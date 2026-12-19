@@ -1,0 +1,303 @@
+"""Command line interface for `oh`."""
+
+from __future__ import annotations
+
+import json as jsonlib
+import sys
+from pathlib import Path
+
+import click
+
+from .. import targets, ui
+from .common import (
+    UsageError,
+    handles_errors,
+    load_resolved,
+    truncate,
+)
+from .conv import _conversation_only, _message_text, conv, validate_start_flags
+
+
+@conv.command("new")
+@click.option("-t", "--task", help="Message to seed the conversation.")
+@click.option("-f", "--file", help="Read the message from a file.")
+@click.option("--repo", help="Cloud: repository to clone (owner/name).")
+@click.option("--branch", help="Cloud: branch to check out.")
+@click.option("--workspace", help="Local: working directory (default: current).")
+@click.option("--sandbox", "sandbox_id", help="Cloud: start inside an existing sandbox.")
+@click.option("--no-run", is_flag=True, help="Send the message without running the agent.")
+@click.option("--no-wait", is_flag=True, help="Return the start task instead of waiting.")
+@click.option("--host", "host_arg", help="Host name or URL.")
+@click.pass_context
+@handles_errors
+def conv_new(
+    ctx: click.Context,
+    task: str | None,
+    file: str | None,
+    repo: str | None,
+    branch: str | None,
+    workspace: str | None,
+    sandbox_id: str | None,
+    no_run: bool,
+    no_wait: bool,
+    host_arg: str | None,
+) -> None:
+    """Create a conversation (and run it, unless --no-run)."""
+    as_json = ctx.obj["json"]
+    message = _message_text(task, file)
+    resolved = load_resolved(host_arg)
+    validate_start_flags(
+        resolved.host.kind,
+        repo=repo,
+        branch=branch,
+        workspace=workspace,
+        sandbox_id=sandbox_id,
+    )
+    with targets.target_for(resolved.host) as target:
+        with ui.console.status("creating the conversation…") as spinner:
+            result = target.create(
+                message,
+                repo=repo,
+                branch=branch,
+                run=not no_run,
+                sandbox_id=sandbox_id,
+                workspace=workspace,
+                wait=not no_wait,
+                on_progress=lambda status: spinner.update(
+                    f"creating the conversation… ({status.get('status')})"
+                ),
+            )
+
+    payload = {
+        "task_id": result.task_id,
+        "conversation_id": result.conversation_id,
+        "status": result.status,
+        "ready": result.ready,
+        "conversation": result.conversation.as_dict() if result.conversation else None,
+    }
+    if as_json:
+        click.echo(jsonlib.dumps(payload, indent=2))
+        return
+    if result.conversation:
+        title = result.conversation.title or ""
+        ui.success(f"created [host]{result.conversation.id}[/] {ui.escape(title)}".rstrip())
+        ui.note(f"status: {result.conversation.status or 'unknown'}")
+        if result.conversation.sandbox_status:
+            ui.note(f"sandbox: {result.conversation.sandbox_status.lower()}")
+        ui.note(f"ui: {result.conversation.ui_url}")
+    else:
+        ui.warn(
+            f"start task {result.task_id} is {result.status}; the conversation id is not ready yet"
+        )
+        ui.note("check with: oh conv list")
+
+
+@conv.command("send")
+@click.argument("conversation", required=True)
+@click.option("-t", "--text", help="Message text (or pipe it on stdin).")
+@click.option("--no-run", is_flag=True, help="Queue the message without running the agent.")
+@click.option("--host", "host_arg", help="Host name or URL.")
+@click.pass_context
+@handles_errors
+def conv_send(
+    ctx: click.Context,
+    conversation: str,
+    text: str | None,
+    no_run: bool,
+    host_arg: str | None,
+) -> None:
+    """Send a message to a conversation."""
+    as_json = ctx.obj["json"]
+    message = _message_text(text, None)
+    resolved = load_resolved(host_arg)
+    with targets.target_for(resolved.host) as target:
+        item = _conversation_only(target, conversation)
+        with ui.console.status("sending…") as spinner:
+            started = target.send(
+                item.id,
+                message,
+                run=not no_run,
+                on_start=lambda: spinner.update("the sandbox was stopped — starting it…"),
+            )
+
+    payload = {"conversation_id": item.id, "sent": True, "run": not no_run, "started": started}
+    if as_json:
+        click.echo(jsonlib.dumps(payload, indent=2))
+        return
+    if started:
+        ui.hint("the sandbox was stopped, so it was started first")
+    ui.success(f"sent to [host]{item.id}[/]" + ("" if no_run else " and running"))
+
+
+def _lifecycle(
+    verb: str, action: str, progress: str, doc: str, *, interrupt_flag: bool = False
+) -> None:
+    """Shared body for stop/start (the machine) and pause/resume (the loop)."""
+
+    @handles_errors
+    def command(ctx, conversation, host_arg, interrupt=False):
+        resolved = load_resolved(host_arg)
+        method = "interrupt" if interrupt else verb
+        with targets.target_for(resolved.host) as target:
+            item = _conversation_only(target, conversation)
+            with ui.console.status("interrupting…" if interrupt else progress):
+                outcome = getattr(target, method)(item.id)
+
+        payload = {
+            "conversation_id": item.id,
+            "action": method,
+            "effective": outcome.done,
+            "detail": outcome.detail,
+        }
+        if ctx.obj["json"]:
+            click.echo(jsonlib.dumps(payload, indent=2))
+        elif outcome.done:
+            detail = f" — {ui.escape(outcome.detail)}" if outcome.detail else ""
+            ui.success(f"{'interrupted' if interrupt else action} [host]{item.id}[/]{detail}")
+        else:
+            ui.warn(f"{ui.escape(outcome.detail)} ([host]{item.id}[/])")
+
+    command.__name__ = f"conv_{verb}"
+    command.__doc__ = doc
+    wrapped = click.pass_context(command)
+    if interrupt_flag:
+        wrapped = click.option(
+            "--interrupt",
+            is_flag=True,
+            help="Cancel the current step now instead of letting it finish.",
+        )(wrapped)
+    wrapped = click.option("--host", "host_arg", help="Host name or URL.")(wrapped)
+    conv.command(verb)(click.argument("conversation", required=True)(wrapped))
+
+
+@conv.command("tags")
+@click.argument("conversation")
+@click.option(
+    "--set",
+    "set_pairs",
+    multiple=True,
+    metavar="KEY=VALUE",
+    help="Set a tag (repeatable).",
+)
+@click.option(
+    "--unset", "unset_keys", multiple=True, metavar="KEY", help="Remove a tag (repeatable)."
+)
+@click.option("--host", "host_arg", help="Host name or URL.")
+@click.pass_context
+@handles_errors
+def conv_tags(
+    ctx: click.Context,
+    conversation: str,
+    set_pairs: tuple[str, ...],
+    unset_keys: tuple[str, ...],
+    host_arg: str | None,
+) -> None:
+    """Show or edit a conversation's tags (the UI calls them labels)."""
+    as_json = ctx.obj["json"]
+    patch: dict = {}
+    for pair in set_pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key:
+            raise UsageError(f"--set expects KEY=VALUE, got {pair!r}")
+        patch[key] = value
+    for key in unset_keys:
+        patch[key] = None
+
+    resolved = load_resolved(host_arg)
+    with targets.target_for(resolved.host) as target:
+        conversation_id = target.resolve_id(conversation)
+        if patch:
+            tags, missed = target.update_tags(conversation_id, patch)
+        else:
+            tags, missed = target.get(conversation_id).tags or {}, []
+
+    if as_json:
+        click.echo(
+            jsonlib.dumps(
+                {"conversation_id": conversation_id, "tags": tags, "not_applied": missed},
+                indent=2,
+            )
+        )
+        return
+    if not tags:
+        ui.warn("no tags")
+    else:
+        ui.table(
+            [ui.Col("KEY", width=20), ui.Col("VALUE")],
+            [[(key, ui.ID_STYLE), value] for key, value in sorted(tags.items())],
+        )
+    for key in missed:
+        ui.warn(f"the server kept its own value for {ui.escape(repr(key))} (server-owned tag)")
+
+
+@conv.command("delete")
+@click.argument("conversation", required=True)
+@click.option("--yes", is_flag=True, help="Do not ask for confirmation.")
+@click.option("--host", "host_arg", help="Host name or URL.")
+@click.pass_context
+@handles_errors
+def conv_delete(ctx: click.Context, conversation: str, yes: bool, host_arg: str | None) -> None:
+    """Delete a conversation (sandbox ids go to `oh sandbox delete`)."""
+    if not yes and not sys.stdin.isatty():
+        raise UsageError("refusing to delete without a confirmation prompt; pass --yes")
+    resolved = load_resolved(host_arg)
+    with targets.target_for(resolved.host) as target:
+        item = _conversation_only(target, conversation)
+        if not yes:
+            title = truncate(item.title or "(untitled)", 60)
+            click.confirm(f"delete conversation {item.id} ({title})?", abort=True)
+        target.delete(item.id)
+
+    payload = {"conversation_id": item.id, "deleted": True}
+    if ctx.obj["json"]:
+        click.echo(jsonlib.dumps(payload, indent=2))
+    else:
+        ui.success(f"deleted [host]{item.id}[/]")
+
+
+@conv.command("download")
+@click.argument("conversation", required=True)
+@click.option("-o", "--output", default=".", show_default=True, help="Directory for the archive.")
+@click.option("--host", "host_arg", help="Host name or URL.")
+@click.pass_context
+@handles_errors
+def conv_download(ctx: click.Context, conversation: str, output: str, host_arg: str | None) -> None:
+    """Download the conversation trajectory as a zip."""
+    resolved = load_resolved(host_arg)
+    with targets.target_for(resolved.host) as target:
+        conversation_id = target.resolve_id(conversation)
+        with ui.console.status("Downloading…"):
+            path = target.download(conversation_id, Path(output))
+
+    payload = {"conversation_id": conversation_id, "path": str(path)}
+    if ctx.obj["json"]:
+        click.echo(jsonlib.dumps(payload, indent=2))
+    else:
+        ui.success(f"saved [key]{path}[/] ({path.stat().st_size:,} bytes)")
+
+
+_lifecycle(
+    "stop",
+    "stopped",
+    "stopping the sandbox…",
+    "Stop a conversation's sandbox (cloud; the UI calls it Stop).",
+)
+_lifecycle(
+    "start",
+    "started",
+    "starting the sandbox (a cold start can take a minute)…",
+    "Start a stopped conversation's sandbox (cloud; the UI calls it Start).",
+)
+_lifecycle(
+    "pause",
+    "paused",
+    "pausing…",
+    "Pause the agent after the current step (--interrupt cancels it now).",
+    interrupt_flag=True,
+)
+_lifecycle(
+    "resume",
+    "resumed",
+    "resuming…",
+    "Resume a paused agent.",
+)

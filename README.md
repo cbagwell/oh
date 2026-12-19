@@ -1,0 +1,145 @@
+# `oh` — a gh-style CLI for OpenHands
+
+One command line for **OpenHands Cloud** and **Agent Canvas** (a local agent
+server).
+
+Pre-1.0. Conversation, sandbox, resource and LLM-key commands are implemented;
+settings/profile editing is deliberately not (that API surface is still moving).
+
+## Install
+
+```bash
+uv tool install openhands-oh    # from PyPI; also: pipx install openhands-oh
+```
+
+The distribution is `openhands-oh` because `oh` is taken on PyPI; the import
+package and the command are both `oh`.
+
+From a checkout, for development:
+
+```bash
+uv sync                 # create the venv
+uv run oh --help
+uv tool install .       # optional: put `oh` on PATH
+```
+
+## Log in
+
+```bash
+oh auth login                          # finds a running agent-canvas and uses its key
+oh auth login --host https://app.all-hands.dev   # cloud, via browser device flow
+oh auth login --host https://openhands.acme.internal --name acme   # self-hosted Enterprise
+oh auth status                         # every host, checked live
+oh auth switch acme                    # move the current host
+```
+
+Hosts are named entries in `~/.config/oh/config.yml` (`0600`), with a `kind`
+inferred by probing, not asked for. Credentials live there too;
+`--token-env VAR` stores a reference instead, for CI (the variable must be set
+at login, so the credential can be verified). Local keys are read from
+`$LOCAL_BACKEND_API_KEY` or `~/.openhands/agent-canvas/api-key.txt` and re-read
+on each use, so rotating them needs no re-login.
+
+If both are given, the one closest to the command wins, and `OH_HOST` is the
+fallback when neither is.
+
+Anything that prints a credential (`auth token`, `auth export`, `llm key`,
+`llm rotate`, `llm export`) refuses when stdout is a terminal unless `--force`
+is given, so a credential does not land in scrollback by accident; pipes and
+redirects are unaffected.
+
+## Use
+
+```bash
+# conversations
+oh conv list --status running
+oh conv list --title-contains pagination --tag team=platform --since 7d
+oh conv find "squash all commits"   # which conversation was that?
+oh conv show 68c7d7ad            # short ids expand like git SHAs (and a trailing … is fine)
+oh conv logs 68c7d7ad --json     # raw events for scripts
+oh conv logs 68c7d7ad --tool terminal -xx   # the shell session, every line of output
+oh conv logs 68c7d7ad --kind ActionEvent,ObservationEvent -x   # just the steps, no chatter
+oh conv logs 68c7d7ad --source agent --kind MessageEvent -x   # just what the model said and did
+oh conv logs 68c7d7ad -f         # keep the view, print new steps as they arrive (full output)
+oh conv new -t "add pagination to /users" --repo acme/api --branch main
+oh conv send 68c7d7ad -t "also update the tests"   # starts a stopped sandbox first, like the UI
+oh conv pause 68c7d7ad           # after the current step, on either plane (the sandbox keeps running)
+oh conv pause 68c7d7ad --interrupt   # cancel the running step now
+oh conv resume 68c7d7ad          # continue a paused agent
+oh conv stop 68c7d7ad            # cloud: stop the sandbox (the UI's Stop); `oh conv start` brings it back
+oh conv delete 68c7d7ad --yes    # conversation ids only; sandbox ids go to `oh sandbox`
+oh conv tags 68c7d7ad --set team=platform
+oh conv download 68c7d7ad -o ./trajectories
+
+# inside the sandbox
+oh conv exec 68c7d7ad -- git status --short   # runs in the conversation's workspace
+oh conv exec 68c7d7ad --cwd /tmp -- ls -la    # elsewhere; exit code is the remote one
+oh conv file put 68c7d7ad ./local.txt /workspace/project/local.txt
+oh conv file get 68c7d7ad /workspace/project/README.md
+oh conv open 68c7d7ad --vscode   # public editor URL on cloud
+
+# resources
+oh sandbox list                  # cloud sandboxes, with warm/cold
+oh sandbox stop <id>             # the same pod pause as `oh conv stop`, addressed by sandbox id
+oh secret list | set NAME --value-stdin | unset NAME
+oh key list | create NAME | delete ID   # cloud *access* keys, not LLM keys
+oh llm export                    # LLM_API_KEY + LLM_BASE_URL for a local agent
+oh api /api/v1/users/me          # escape hatch, any path
+```
+
+## Scripting
+
+`--json` makes every command scriptable. The ids it prints are what the other
+commands accept:
+
+```bash
+# every conversation that mentions a ticket, as ids
+oh conv find "PROJ-1234" --json | jq -r '.matches[].conversation.id'
+
+# one row per conversation: id, title, status (`.conversations` carries the rows,
+# with `total`/`truncated` alongside so a script can see it was cut short)
+oh conv list --json --limit 1000 | jq -r '.conversations[] | [.id, .status, .title] | @tsv'
+```
+
+A local agent server creates each conversation's workspace at
+`~/workspace/project/<id>`, and deleting the conversation leaves the directory
+behind. To find those, compare the conversation ids with what is on disk — note
+the directory name is the id **without** dashes:
+
+```bash
+# 1. candidates: id-shaped directories with no conversation of that id
+comm -13 \
+  <(oh conv list --json --limit 1000 | jq -r '.conversations[].id | gsub("-"; "")' | LC_ALL=C sort) \
+  <(ls -1 ~/workspace/project | grep -E '^[0-9a-f]{32}$' | LC_ALL=C sort) > /tmp/orphans.txt
+
+# 2. confirm each one with the server, then print (do not run) the removals
+while read -r id; do
+  oh conv show "$id" >/dev/null 2>&1 || echo "rm -rf ~/workspace/project/$id"
+done < /tmp/orphans.txt
+```
+
+`grep` keeps only id-shaped names, so unrelated checkouts in the same directory
+are ignored, and step 2 re-checks every candidate through `conv show` (exit code
+`1` means no such conversation) before anything is suggested for deletion.
+Review the output and `du -sh` the paths first; then run the lines you want.
+
+## Development
+
+```bash
+uv sync --dev
+uv run pytest            # no network needed
+uv run ruff check .      # lint
+uv run ruff format .     # format
+```
+
+Contributions welcome.
+
+`--debug` prints every request so behaviour is easy to trace, and `--json`,
+`--debug` and `--host` are accepted before or after the command name.
+
+Guidance for agents working on the code (layout and conventions) lives in
+[`AGENTS.md`](https://github.com/cbagwell/oh/blob/main/AGENTS.md).
+
+## License
+
+MIT — see [LICENSE](https://github.com/cbagwell/oh/blob/main/LICENSE).

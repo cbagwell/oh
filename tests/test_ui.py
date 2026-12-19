@@ -1,0 +1,102 @@
+from io import StringIO
+
+from rich.console import Console
+
+from oh import ui
+
+
+def _capture(monkeypatch, width: int) -> StringIO:
+    out = StringIO()
+    monkeypatch.setattr(
+        ui, "console", Console(width=width, file=out, force_terminal=False, no_color=True)
+    )
+    return out
+
+
+def test_id_column_survives_narrow_width(monkeypatch):
+    out = _capture(monkeypatch, 40)
+    cols = [ui.Col("ID", width=8), ui.Col("TITLE")]
+    ui.table(cols, [["68c7d7ad", "t" * ui.budget(cols)]])
+
+    rendered = out.getvalue()
+    assert "68c7d7ad" in rendered
+    assert "…" not in rendered.split("68c7d7ad")[1].split("\n")[0][:8]
+
+
+def test_budget_accounts_for_padding(monkeypatch):
+    _capture(monkeypatch, 80)
+    cols = [ui.Col("ID", width=8), ui.Col("TITLE")]
+    # 80 - (8 fixed) - (2 padding * 2 columns) - 1 slack
+    assert ui.budget(cols) == 80 - 8 - 4 - 1
+
+
+def test_budget_has_a_floor(monkeypatch):
+    _capture(monkeypatch, 20)
+    cols = [ui.Col("ID", width=8), ui.Col("TITLE")]
+    assert ui.budget(cols) >= 12
+
+
+def test_term_width_honours_columns_env(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "97")
+    assert ui.term_width() == 97
+
+
+def _forced(monkeypatch) -> StringIO:
+    """A console that emits colour even though the test is not a terminal."""
+    out = StringIO()
+    monkeypatch.setattr(
+        ui, "console", Console(width=120, file=out, force_terminal=True, no_color=False)
+    )
+    return out
+
+
+def test_status_style_follows_the_lifecycle():
+    assert ui.status_style("running") == "green"
+    assert ui.status_style("RUNNING") == "green"
+    assert ui.status_style("paused") == "yellow"
+    assert ui.status_style("waiting_for_confirmation") == "yellow"
+    assert ui.status_style("error") == "red"
+    assert ui.status_style("stuck") == "red"
+    assert ui.status_style("finished") == "dim"
+    # A status this build has never heard of stays plain rather than guessing.
+    assert ui.status_style("brand-new-state") == ""
+    assert ui.status_style(None) == ""
+
+
+def test_health_style_reads_auth_list_cells():
+    assert ui.health_style("ok") == "green"
+    assert ui.health_style("ok (v1.73.1)") == "green"
+    assert ui.health_style("error: 401 Unauthorized") == "red"
+    assert ui.health_style("never") == "dim"
+    assert ui.health_style("2026-12-17T03:58:38Z") == ui.META_STYLE
+
+
+def test_cell_dims_a_bare_placeholder():
+    assert ui.cell("-", ui.ID_STYLE) == ("-", "dim")
+    assert ui.cell("acme/api", ui.ID_STYLE) == ("acme/api", ui.ID_STYLE)
+
+
+def test_styled_cells_colour_only_when_the_terminal_supports_it(monkeypatch):
+    out = _forced(monkeypatch)
+    ui.table([ui.Col("STATUS", width=8)], [[("running", "green")]])
+
+    assert "\x1b[32mrunning" in out.getvalue()
+
+
+def test_tuple_cells_are_literal_text(monkeypatch):
+    out = _capture(monkeypatch, 60)
+    ui.table([ui.Col("TITLE")], [[("[red]not markup[/]", "green")]])
+
+    assert "[red]not markup[/]" in out.getvalue()
+
+
+def test_highlight_picks_out_every_occurrence_and_keeps_the_base_out_of_it():
+    text = ui.highlight("needle and NEEDLE", "needle", base="dim")
+
+    assert text.plain == "needle and NEEDLE"
+    assert [span.style for span in text.spans] == ["bold yellow", "dim", "bold yellow"]
+
+
+def test_highlight_without_a_needle_is_the_plain_text():
+    assert ui.highlight("nothing to see", "").plain == "nothing to see"
+    assert ui.highlight("nothing to see", "").spans == []

@@ -1,0 +1,311 @@
+"""Shared CLI plumbing: the root group, output flags, error mapping, helpers."""
+
+from __future__ import annotations
+
+import functools
+import json as jsonlib
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+import click
+import httpx
+
+from .. import config as cfglib
+from .. import resolve, targets, ui
+from ..config import ConfigError
+
+EXIT_USAGE = 2
+EXIT_AUTH = 4
+
+
+def kind_label(kind: str) -> str:
+    return "agent-server" if kind == "local" else "cloud"
+
+
+def guard_secret(force: bool = False) -> None:
+    """Refuse to print a credential onto a terminal unless `force`.
+
+    Pipes and redirects are unaffected, so scripts keep working.
+    """
+    if sys.stdout.isatty() and not force:
+        raise UsageError("refusing to print a credential to a terminal; pass --force")
+
+
+class UsageError(click.ClickException):
+    exit_code = EXIT_USAGE
+
+
+class AuthRequired(click.ClickException):
+    exit_code = EXIT_AUTH
+
+
+def handles_errors(fn):
+    """Map config/transport exceptions onto CLI exit codes in one place.
+
+    Every command used to carry its own copy of this five-handler block.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ConfigError as exc:
+            raise UsageError(str(exc)) from exc
+        except targets.AmbiguousId as exc:
+            print_ambiguous(exc)
+            raise UsageError(f"ambiguous id {exc.prefix!r}; use a longer prefix") from exc
+        except targets.InvalidArgument as exc:
+            raise UsageError(str(exc)) from exc
+        except targets.AuthRejected as exc:
+            raise AuthRequired(str(exc)) from exc
+        except targets.AuthError as exc:
+            raise AuthRequired(str(exc)) from exc
+        except httpx.HTTPError as exc:
+            # Nothing should reach this net (transport maps its own errors), but a
+            # stray httpx failure must never surface as a traceback.
+            raise click.ClickException(f"cannot reach the host: {exc}") from exc
+        except targets.NotReady as exc:
+            raise click.ClickException(str(exc)) from exc
+        except targets.TargetError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+    return wrapper
+
+
+def http_client(timeout: float = 15.0) -> httpx.Client:
+    return httpx.Client(timeout=timeout, follow_redirects=True)
+
+
+def read_api_key(api_key: str | None, stdin: bool, env_var: str | None) -> str | None:
+    if api_key:
+        return api_key.strip()
+    if stdin:
+        return sys.stdin.read().strip() or None
+    if env_var:
+        return os.environ.get(env_var, "").strip() or None
+    return None
+
+
+def source_for(stdin: bool, env_var: str | None) -> str | None:
+    if env_var:
+        return f"env:{env_var}"
+    return None
+
+
+def _json_callback(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
+    """Let `--json` appear after the subcommand, not only before it."""
+    if value:
+        ctx.ensure_object(dict)["json"] = True
+
+
+def _json_option() -> click.Option:
+    return click.Option(
+        ["--json", "as_json"],
+        is_flag=True,
+        expose_value=False,
+        callback=_json_callback,
+        help="Machine-readable output.",
+    )
+
+
+def _debug_callback(_ctx: click.Context, _param: click.Parameter, value: bool) -> None:
+    if value:
+        targets.set_debug(True)
+
+
+def _debug_option() -> click.Option:
+    return click.Option(
+        ["--debug", "debug"],
+        is_flag=True,
+        expose_value=False,
+        callback=_debug_callback,
+        help="Log each request (plane and URL, never credentials).",
+    )
+
+
+def _host_callback(ctx: click.Context, _param: click.Parameter, value: str | None) -> None:
+    if value:
+        ctx.ensure_object(dict)["host"] = value
+
+
+_HOST_HELP = "Host name or URL (a command's own --host wins over this one)."
+
+
+def _host_option() -> click.Option:
+    return click.Option(
+        ["--host", "host"],
+        expose_value=False,
+        callback=_host_callback,
+        help=_HOST_HELP,
+    )
+
+
+def add_global_flags(group: click.Group) -> None:
+    """Attach `--json`, `--debug` and `--host` to every command, groups included.
+
+    `--host` is only attached where a command has no `--host` of its own, so
+    `oh --host acme conv list`, `oh conv --host acme list` and
+    `oh conv list --host acme` all work and the closest one wins.
+    """
+    for command in group.commands.values():
+        names = {getattr(param, "name", None) for param in command.params}
+        opts = {opt for param in command.params for opt in getattr(param, "opts", [])}
+        if "as_json" not in names:
+            command.params.append(_json_option())
+        if "debug" not in names:
+            command.params.append(_debug_option())
+        if "--host" not in opts:
+            command.params.append(_host_option())
+        if isinstance(command, click.Group):
+            add_global_flags(command)
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
+@click.option("--host", "host", expose_value=False, callback=_host_callback, help=_HOST_HELP)
+@click.option(
+    "--debug",
+    is_flag=True,
+    expose_value=False,
+    callback=_debug_callback,
+    help="Log each request (plane and URL, never credentials).",
+)
+@click.version_option(package_name="openhands-oh", prog_name="oh")
+@click.pass_context
+def main(ctx: click.Context, as_json: bool) -> None:
+    """A gh-style CLI for OpenHands Cloud and Agent Canvas."""
+    ctx.ensure_object(dict)
+    ctx.obj["json"] = as_json
+
+
+def short_time(value: str | None) -> str:
+    return str(value)[:16].replace("T", " ") if value else "-"
+
+
+def truncate(value: str | None, width: int = 40) -> str:
+    text = (value or "-").replace("\n", " ")
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def print_ambiguous(exc: targets.AmbiguousId) -> None:
+    """List the candidates, on stderr, so `--json` stdout stays machine-readable."""
+    ctx = click.get_current_context(silent=True)
+    as_json = bool(ctx is not None and ctx.obj and ctx.obj.get("json"))
+    if as_json:
+        payload = {
+            "error": "ambiguous id",
+            "prefix": exc.prefix,
+            "matches": [
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "status": item.status,
+                    "updated_at": item.updated_at,
+                }
+                for item in exc.matches
+            ],
+        }
+        click.echo(jsonlib.dumps(payload), err=True)
+        return
+    ui.warn(f"{ui.escape(repr(exc.prefix))} matches {len(exc.matches)} conversations:")
+    ui.table(
+        [
+            ui.Col("ID", width=8),
+            ui.Col("TITLE"),
+            ui.Col("STATUS", width=8),
+            ui.Col("UPDATED", width=16),
+        ],
+        [
+            [
+                item.id[:8],
+                item.title or "(untitled)",
+                item.status or "-",
+                short_time(item.updated_at),
+            ]
+            for item in exc.matches[:10]
+        ],
+        stderr=True,
+    )
+
+
+def cloud_target(resolved: resolve.Resolved, feature: str) -> targets.CloudTarget:
+    """Return the target for a cloud-only feature, or explain why it can't be."""
+    if resolved.host.kind != "cloud":
+        raise UsageError(f"{feature} is a cloud concept; a local host has no such resource")
+    target = targets.target_for(resolved.host)
+    assert isinstance(target, targets.CloudTarget)
+    return target
+
+
+def load_resolved(host_arg: str | None) -> resolve.Resolved:
+    """Resolve the host a command should use.
+
+    A command's own `--host` wins; otherwise the global one (`oh --host ... cmd`)
+    applies, then `OH_HOST`, then the configured current host.
+    """
+    if host_arg is None:
+        ctx = click.get_current_context(silent=True)
+        obj = getattr(ctx, "obj", None)
+        if isinstance(obj, dict):
+            host_arg = obj.get("host")
+    return resolve.resolve(cfglib.load(), host_arg)
+
+
+RELATIVE_TIME_RE = re.compile(r"^(\d+)([mhdw])$")
+_TIME_UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+
+
+def parse_when(value: str | None) -> datetime | None:
+    """Parse `7d` / `12h` / `30m` / `2w` or an ISO date into an aware datetime."""
+    if not value:
+        return None
+    text = value.strip()
+    match = RELATIVE_TIME_RE.match(text.lower())
+    if match:
+        delta = timedelta(**{_TIME_UNITS[match.group(2)]: int(match.group(1))})
+        return datetime.now(timezone.utc) - delta
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise UsageError(f"cannot parse time {value!r}; use 7d, 12h or an ISO date") from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def parse_tags(pairs: tuple[str, ...]) -> dict[str, str]:
+    """Turn repeatable `KEY=VALUE` options into a dict."""
+    tags: dict[str, str] = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key:
+            raise UsageError(f"--tag expects KEY=VALUE, got {pair!r}")
+        tags[key] = value
+    return tags
+
+
+def conversation_filters(
+    *,
+    status: str | None = None,
+    repo: str | None = None,
+    title_contains: str | None = None,
+    tag_pairs: tuple[str, ...] = (),
+    since: str | None = None,
+    until: str | None = None,
+    has_tags: tuple[str, ...] = (),
+    without_tags: tuple[str, ...] = (),
+    automations: bool | None = None,
+    archived: bool | None = None,
+) -> targets.Filters:
+    return targets.Filters(
+        status=status,
+        repo=repo,
+        title_contains=title_contains,
+        tags=parse_tags(tag_pairs),
+        since=parse_when(since),
+        until=parse_when(until),
+        has_tags=has_tags,
+        without_tags=without_tags,
+        automations=automations,
+        archived=archived,
+    )

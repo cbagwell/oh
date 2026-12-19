@@ -1,0 +1,101 @@
+name: Publish
+
+# PyPI filenames are immutable: a version can be uploaded once, ever, and
+# deleting it does not free the name. So this runs from a tag, refuses a tag
+# that disagrees with pyproject.toml, and can be rehearsed against TestPyPI
+# first (workflow_dispatch, default). Authentication is Trusted Publishing:
+# there is no token to store, just the `id-token: write` permission.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      index:
+        description: Where to publish.
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - name: The tag and the version must agree
+        if: github.event_name == 'push'
+        run: |
+          version=$(python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          fi
+      - name: A manual run publishes main, nothing else
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "dispatch from main, not $GITHUB_REF" >&2
+          exit 1
+      # The tag, not main, is what becomes permanent; CI gating main is not enough.
+      - run: uv sync --locked --dev
+      - run: uv run pytest -q
+      - run: uv build
+      - name: The metadata and the long description render
+        run: uvx twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  testpypi:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.index == 'testpypi'
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: astral-sh/setup-uv@v7
+        with:
+          # No checkout, so setup-uv has nothing to key a cache on (it warns
+          # and caches nothing); `uv publish` needs no Python environment.
+          enable-cache: false
+      # --check-url makes a retry survive a half-finished upload: a wheel that
+      # landed before the sdist failed is skipped instead of failing the re-run.
+      # It cannot paper over a changed artifact for a *published* version,
+      # because the build comes from the tagged commit — but never move a tag
+      # once it has published; bump the version instead.
+      - run: uv publish --trusted-publishing always --check-url https://test.pypi.org/simple/ --publish-url https://test.pypi.org/legacy/ dist/*
+
+  pypi:
+    needs: build
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.index == 'pypi')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: astral-sh/setup-uv@v7
+        with:
+          # Same as TestPyPI: no checkout, nothing to cache.
+          enable-cache: false
+      # Same retry story as TestPyPI: if the wheel uploaded and the sdist failed,
+      # the re-run skips the wheel and finishes the job instead of stranding a
+      # half-published version. A published version never changes, so the skip
+      # can only ever mean "already up there, byte for byte".
+      - run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/*

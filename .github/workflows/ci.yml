@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked --dev
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pytest -q
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v7
+      - run: uv build
+      - name: The wheel ships the license, the package and the console script
+        run: |
+          python -m zipfile -l dist/*.whl | tee wheel.txt
+          grep -q 'oh/cli/conv_actions.py' wheel.txt
+          grep -q 'oh/py.typed' wheel.txt
+          grep -q 'LICENSE' wheel.txt
+      - name: Install the wheel in a clean venv and run it
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install --quiet dist/*.whl
+          cd /tmp  # keep the checkout off sys.path so the wheel is what runs
+          /tmp/smoke/bin/oh --version
+          /tmp/smoke/bin/oh --help > /dev/null
+          /tmp/smoke/bin/python -c "import oh, importlib.metadata as m; assert 'site-packages' in oh.__file__, oh.__file__; print(m.version('openhands-oh'), oh.__file__)"

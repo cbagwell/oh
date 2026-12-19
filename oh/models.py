@@ -1,0 +1,301 @@
+"""Conversations, filters and the pure helpers both planes share.
+
+Nothing here talks to the network, so these types can be imported by the CLI
+and by `render.py` without pulling in httpx.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from .errors import InvalidArgument
+
+
+@dataclass(frozen=True)
+class LifecycleOutcome:
+    """What a stop/start/pause/resume/interrupt did.
+
+    Every one of these endpoints answers 200 whether or not it acts: the agent
+    server's `/pause` only transitions IDLE and RUNNING (it is a no-op on
+    finished, stuck, error or waiting-for-confirmation conversations).
+    """
+
+    done: bool
+    detail: str | None = None
+
+
+@dataclass
+class StartResult:
+    """Outcome of a start request: the task, and the conversation once it exists."""
+
+    task: dict
+    conversation: Conversation | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self.conversation is not None
+
+    @property
+    def status(self) -> str | None:
+        return self.task.get("status") or (self.conversation.status if self.conversation else None)
+
+    @property
+    def task_id(self) -> str | None:
+        return self.task.get("id")
+
+    @property
+    def conversation_id(self) -> str | None:
+        return self.task.get("app_conversation_id") or (
+            self.conversation.id if self.conversation else None
+        )
+
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
+MIN_PREFIX = 4
+FULL_ID_LENGTH = 32
+# Cloud sandbox ids are 22 base62 characters: long enough to look like a prefix,
+# but no conversation matches them.
+SANDBOX_ID_LENGTH = 22
+ELLIPSIS_RE = re.compile(r"[…\.]+$")
+
+
+def clean_id(value: str) -> str:
+    """Normalise a pasted id: strip quotes/space and a trailing ellipsis.
+
+    `oh conv list` shows short ids and truncates titles with `…`, so people copy
+    things like `68c7d7ad…`. Treat that as `68c7d7ad`.
+    """
+    text = value.strip().strip("'\"")
+    text = ELLIPSIS_RE.sub("", text).strip()
+    return text
+
+
+def ensure_id(value: str) -> str:
+    """Reject anything that cannot be a conversation id or prefix."""
+    if not ID_RE.match(value):
+        raise InvalidArgument(
+            f"{value!r} does not look like a conversation id "
+            "(expected 4-64 characters of letters, digits, '-' or '_'); "
+            "copy the id from `oh conv list`"
+        )
+    return value
+
+
+# The sandbox lifecycle calls its resting state PAUSED, but here "pause" already
+# means the agent loop (`oh conv pause`); the sandbox verb is `stop`.
+SANDBOX_LABELS = {"paused": "stopped"}
+
+
+def sandbox_label(status: str | None) -> str | None:
+    """The CLI's word for a sandbox lifecycle state, matched case-insensitively."""
+    raw = (status or "").strip().lower()
+    if not raw:
+        return None
+    return SANDBOX_LABELS.get(raw, raw)
+
+
+@dataclass
+class Conversation:
+    id: str
+    title: str | None = None
+    status: str | None = None
+    sandbox_status: str | None = None
+    sandbox_id: str | None = None
+    repo: str | None = None
+    branch: str | None = None
+    model: str | None = None
+    workspace: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    ui_url: str | None = None
+    agent_server_url: str | None = None
+    trigger: str | None = None
+    tags: dict = field(default_factory=dict)
+    raw: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "status": self.status,
+            "sandbox_status": self.sandbox_status,
+            "sandbox_id": self.sandbox_id,
+            "repo": self.repo,
+            "branch": self.branch,
+            "model": self.model,
+            "workspace": self.workspace,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "ui_url": self.ui_url,
+            "trigger": self.trigger,
+            "tags": self.tags,
+        }
+
+    def display_status(self) -> str | None:
+        """The one word a conversation gets in `conv list`.
+
+        Archived wins (it is a state the user produced), then the agent's own
+        execution status, then the sandbox state: a stopped sandbox is all the
+        cloud app server reports once the agent is no longer running, and
+        `stopped` is the CLI's word for it. Local conversations have no sandbox,
+        so they show their execution status alone.
+        """
+        if is_archived(self):
+            return "archived"
+        return self.status or sandbox_label(self.sandbox_status)
+
+
+# The tags the Agent Canvas UI stamps on conversations, and the ones the SDK's
+# automation workspace attaches at creation (`sdk/automation`, `workspace/remote`)
+# and the agent server groups projects by (`conversation_service._AUTOMATION_TAG_KEYS`).
+AUTOMATION_TAG_KEYS = ("automationtrigger", "automationid", "automationname", "automationrunid")
+
+
+@dataclass
+class Filters:
+    """Conversation filters. Each plane applies the subset it can server-side."""
+
+    status: str | None = None
+    repo: str | None = None
+    title_contains: str | None = None
+    tags: dict[str, str] = field(default_factory=dict)
+    since: datetime | None = None
+    until: datetime | None = None
+    has_tags: tuple[str, ...] = ()
+    without_tags: tuple[str, ...] = ()
+    # None: no filter. True: only automation runs. False: hide them.
+    automations: bool | None = None
+    # None: every partition. True: archived only. False: active only.
+    archived: bool | None = None
+
+    @property
+    def empty(self) -> bool:
+        return not self.active_fields()
+
+    def active_fields(self) -> set[str]:
+        """Names of the filters that are set, for the per-plane server/client split."""
+        active = set()
+        for name in ("status", "repo", "title_contains", "tags", "since", "until"):
+            if getattr(self, name):
+                active.add(name)
+        if self.has_tags:
+            active.add("has_tags")
+        if self.without_tags:
+            active.add("without_tags")
+        if self.automations is not None:
+            active.add("automations")
+        if self.archived is not None:
+            active.add("archived")
+        return active
+
+
+def is_archived(conversation: Conversation) -> bool:
+    """Archived as a UI shows it: the sidebar tag, or a deleted cloud sandbox.
+
+    Both are states a user can see and produce in a UI. The agent server also has
+    an archive partition (`/api/conversations/{id}/archive`), but no UI uses it —
+    the sidebar archives with a tag — so `oh` ignores it rather than inventing a
+    third state no user can reach.
+    """
+    if str(conversation.tags.get("archived", "")).lower() == "true":
+        return True
+    return (conversation.sandbox_status or "").upper() == "MISSING"
+
+
+def is_automation_conversation(conversation: Conversation) -> bool:
+    """Cloud stamps `trigger`; local agent servers stamp automation tags."""
+    if conversation.trigger == "automation":
+        return True
+    tags = conversation.tags or {}
+    return any(tags.get(key) for key in AUTOMATION_TAG_KEYS)
+
+
+@dataclass
+class MessageMatches:
+    """Result of a message-text search inside one conversation."""
+
+    count: int
+    events: list[dict] = field(default_factory=list)
+    scanned: int = 0
+    truncated: bool = False
+
+    @property
+    def hit(self) -> bool:
+        return self.count > 0
+
+
+def parse_timestamp(value: str | None) -> datetime | None:
+    """Parse an API timestamp, treating a naive value as UTC."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _newest_first(conversation: Conversation) -> datetime:
+    """Sort key for merged partitions; undated conversations go last."""
+    return parse_timestamp(conversation.updated_at) or datetime.min.replace(tzinfo=timezone.utc)
+
+
+def event_text(event: dict) -> str:
+    """Text of a message event (content blocks plus reasoning), for snippets."""
+    message = event.get("llm_message") or {}
+    content = message.get("content") if isinstance(message, dict) else None
+    parts: list[str] = []
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text") or "")
+    reasoning = event.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning.strip():
+        parts.append(reasoning)
+    return "\n".join(part for part in parts if part).strip()
+
+
+def event_summary(event: dict) -> str:
+    """One line describing an event, for `oh conv logs`."""
+    kind = event.get("kind", "")
+    if kind == "MessageEvent":
+        message = event.get("llm_message") or event.get("message") or {}
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            return content.replace("\n", " ")[:120]
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    return (part.get("text") or "").replace("\n", " ")[:120]
+        return ""
+    if kind == "ActionEvent":
+        action = event.get("action") or {}
+        parts = [action[key] for key in ("command", "path") if action.get(key)]
+        detail = " ".join(str(part) for part in parts)
+        return f"{event.get('tool_name', '')} {detail}".strip()[:120]
+    if kind == "ObservationEvent":
+        observation = event.get("observation") or {}
+        output = observation.get("stdout") or observation.get("content") or ""
+        if isinstance(output, list):
+            pieces = []
+            for item in output:
+                if isinstance(item, dict):
+                    pieces.append(str(item.get("text") or item.get("type") or ""))
+                else:
+                    pieces.append(str(item))
+            output = " ".join(pieces)
+        text = " ".join(str(output).split())
+        first = text[:120]
+        return (
+            f"{event.get('tool_name', '')}: {first}" if first else str(event.get("tool_name") or "")
+        )
+    if kind == "ConversationStateUpdateEvent":
+        key = event.get("key")
+        if key in ("full_state", "stats"):
+            return ""
+        return f"{key} = {str(event.get('value'))[:60]}"
+    return ""

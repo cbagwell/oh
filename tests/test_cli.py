@@ -1,0 +1,2570 @@
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+from click.testing import CliRunner
+
+from oh import targets as targets_mod
+from oh.cli import main
+from oh.targets import Conversation
+
+
+class _FakeTargetBase(targets_mod.Target):
+    """Ad-hoc fakes stand in for a real target, so they inherit its shared surface.
+
+    Only `__init__` is overridden: there is no host to wire up, and the routes
+    each test needs (`find`, `get`, `pause`, ...) are stubbed on the subclass.
+    """
+
+    def __init__(self):
+        self.host = SimpleNamespace(name="fake", kind="cloud")
+        self.base = "http://fake"
+        self._client = None
+        self._owns = False
+
+
+def test_validate_start_flags_rejects_cross_plane_flags():
+    from oh.cli import UsageError, validate_start_flags
+
+    # Cloud: --workspace is meaningless (the sandbox clones --repo).
+    with pytest.raises(UsageError) as exc:
+        validate_start_flags("cloud", repo=None, branch=None, workspace="/tmp/x", sandbox_id=None)
+    assert "--workspace" in str(exc.value)
+
+    # Local: the clone flags are meaningless (the directory is the repo).
+    for kwargs in (
+        {"repo": "acme/api", "branch": None, "workspace": None, "sandbox_id": None},
+        {"repo": None, "branch": "main", "workspace": None, "sandbox_id": None},
+        {"repo": None, "branch": None, "workspace": None, "sandbox_id": "sbx1"},
+    ):
+        with pytest.raises(UsageError) as exc:
+            validate_start_flags("local", **kwargs)
+        assert "cloud hosts" in str(exc.value)
+
+    # Valid combinations pass silently.
+    validate_start_flags("cloud", repo="acme/api", branch="main", workspace=None, sandbox_id=None)
+    validate_start_flags("local", repo=None, branch=None, workspace="/tmp/x", sandbox_id=None)
+
+
+def test_json_accepted_after_subcommand(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+    result = CliRunner().invoke(main, ["conv", "list", "--json"])
+    assert "No such option" not in result.output
+    # No hosts configured in the temp dir: it should be a config error, not a usage error.
+    assert result.exit_code == 2
+
+
+def test_json_accepted_before_subcommand(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+    result = CliRunner().invoke(main, ["--json", "conv", "list"])
+    assert "No such option" not in result.output
+    assert result.exit_code == 2
+
+
+def test_json_available_on_auth_and_config_commands(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+    runner = CliRunner()
+    for argv in (["auth", "list", "--json"], ["config", "path", "--json"]):
+        result = runner.invoke(main, argv)
+        assert "No such option" not in result.output
+
+
+def test_help_shows_json_once():
+    result = CliRunner().invoke(main, ["conv", "list", "--help"])
+    assert result.exit_code == 0
+    assert result.output.count("--json") == 1
+
+
+def test_version_flag_reads_distribution_metadata():
+    result = CliRunner().invoke(main, ["--version"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.startswith("oh, version ")
+    assert "No package metadata" not in result.output
+
+
+def test_json_available_on_a_group(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+
+    result = CliRunner().invoke(main, ["conv", "--json", "list"])
+
+    assert "No such option" not in result.output
+    assert result.exit_code == 2
+
+
+def test_config_path_json(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+
+    result = CliRunner().invoke(main, ["config", "path", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["path"].endswith("config.yml")
+
+
+def test_config_list_hides_stored_keys(tmp_path, monkeypatch):
+    _write_host(
+        tmp_path,
+        monkeypatch,
+        name="local",
+        kind="local",
+        host="http://localhost:8000",
+        api_key="super-secret-value",
+    )
+
+    result = CliRunner().invoke(main, ["config", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "super-secret-value" not in result.output
+    assert "local" in result.output
+
+
+def test_completion_script_renders():
+    result = CliRunner().invoke(main, ["completion", "bash"])
+
+    assert result.exit_code == 0, result.output
+    assert "_oh_completion" in result.output
+
+
+def test_token_env_must_be_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+    monkeypatch.delenv("OH_MISSING_KEY", raising=False)
+
+    result = CliRunner().invoke(
+        main, ["auth", "login", "--host", "http://127.0.0.1:9", "--token-env", "OH_MISSING_KEY"]
+    )
+
+    assert result.exit_code == 2
+    assert "OH_MISSING_KEY" in result.output
+    assert "not set" in result.output
+
+
+def test_credential_flags_are_mutually_exclusive(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+
+    result = CliRunner().invoke(
+        main,
+        ["auth", "login", "--host", "http://127.0.0.1:9", "--api-key", "k", "--token-env", "OH_X"],
+    )
+
+    assert result.exit_code == 2
+    assert "only one of" in result.output
+
+
+def _exec_harness(monkeypatch, *, workspace=None, get_raises=False):
+    """Point `conv exec` at a target whose sandbox records how it was called."""
+
+    from oh import targets as targets_mod
+    from oh.cli import workspace as workspace_mod
+
+    seen = {}
+
+    class FakeSandbox:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def exec(self, command, cwd=None, timeout=None):
+            seen.update(command=command, cwd=cwd, timeout=timeout)
+            return {"stdout": "", "stderr": "", "exit_code": 0}
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value, max_scan=500):
+            return value
+
+        def get(self, conversation_id):
+            if get_raises:
+                raise targets_mod.TargetError("not found")
+            return SimpleNamespace(workspace=workspace)
+
+        def sandbox(self, conversation_id):
+            return FakeSandbox()
+
+    monkeypatch.setattr(
+        workspace_mod,
+        "load_resolved",
+        lambda host_arg: SimpleNamespace(host=object(), source="test"),
+    )
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeTarget())
+    return seen
+
+
+def test_conv_exec_runs_in_the_conversation_workspace(monkeypatch):
+    seen = _exec_harness(monkeypatch, workspace="/w/project")
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--", "git", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["command"] == "git status"
+    assert seen["cwd"] == "/w/project"
+
+
+def test_conv_exec_cwd_flag_wins_over_the_workspace(monkeypatch):
+    seen = _exec_harness(monkeypatch, workspace="/w/project")
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--cwd", "/tmp", "--", "ls"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["cwd"] == "/tmp"
+
+
+def test_conv_exec_empty_cwd_asks_for_the_server_default(monkeypatch):
+    """`--cwd ""` is the escape hatch: no cwd is sent, the server picks."""
+    seen = _exec_harness(monkeypatch, workspace="/w/project")
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--cwd", "", "--", "ls"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["cwd"] == ""
+
+
+def test_conv_exec_without_a_reported_workspace_leaves_cwd_to_the_server(monkeypatch):
+    seen = _exec_harness(monkeypatch, get_raises=True)
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--", "ls"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["cwd"] is None
+
+
+def test_conv_exec_keeps_a_cwd_after_the_double_dash_in_the_command(monkeypatch):
+    """Past `--` the shell owns the words: `--cwd` there is the command's."""
+    seen = _exec_harness(monkeypatch, workspace="/w/project")
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--", "ls", "--cwd", "/x"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["command"] == "ls --cwd /x"
+    assert seen["cwd"] == "/w/project"
+
+
+def test_conv_exec_propagates_the_remote_exit_code(monkeypatch):
+    from oh import targets as targets_mod
+    from oh.cli import workspace as workspace_mod
+
+    class FakeSandbox:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def exec(self, command, cwd=None, timeout=None):
+            return {"stdout": "", "stderr": "boom\n", "exit_code": 7}
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value, max_scan=500):
+            return value
+
+        def get(self, conversation_id):
+            raise targets_mod.TargetError("not found")
+
+        def sandbox(self, conversation_id):
+            return FakeSandbox()
+
+    monkeypatch.setattr(
+        workspace_mod,
+        "load_resolved",
+        lambda host_arg: SimpleNamespace(host=object(), source="test"),
+    )
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--", "false"])
+
+    assert result.exit_code == 7
+    assert "boom" in result.output
+
+
+def _write_host(tmp_path, monkeypatch, **host_kwargs):
+    from oh import config as cfglib
+
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+    config = cfglib.Config()
+    config.add(cfglib.Host(**host_kwargs))
+    cfglib.save(config)
+
+
+def test_auth_export_quotes_values(tmp_path, monkeypatch):
+    import yaml
+
+    _write_host(
+        tmp_path,
+        monkeypatch,
+        name="local",
+        kind="local",
+        host="http://localhost:8000",
+        api_key="a b$c`d",
+    )
+
+    result = CliRunner().invoke(main, ["auth", "export"])
+
+    assert result.exit_code == 0, result.output
+    assert "export OH_HOST=local" in result.output
+    assert "export OH_TOKEN='a b$c`d'" in result.output
+
+    result = CliRunner().invoke(main, ["auth", "export", "--format", "yaml"])
+
+    assert result.exit_code == 0, result.output
+    assert yaml.safe_load(result.output) == {"OH_HOST": "local", "OH_TOKEN": "a b$c`d"}
+
+
+def test_llm_export_quotes_values(tmp_path, monkeypatch):
+    from oh import targets as targets_mod
+
+    _write_host(
+        tmp_path,
+        monkeypatch,
+        name="cloud",
+        kind="cloud",
+        host="https://cloud.test",
+        api_key="k",
+    )
+
+    class FakeCloud(targets_mod.CloudTarget):
+        def llm_key(self):
+            return "sk-a b$c"
+
+        def llm_base_url(self):
+            return "https://llm.test/v1"
+
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeCloud(host))
+
+    result = CliRunner().invoke(main, ["llm", "export"])
+
+    assert result.exit_code == 0, result.output
+    assert "export LLM_API_KEY='sk-a b$c'" in result.output
+    assert "export LLM_BASE_URL=https://llm.test/v1" in result.output
+
+
+def test_auth_token_json_is_an_object(tmp_path, monkeypatch):
+    _write_host(
+        tmp_path,
+        monkeypatch,
+        name="local",
+        kind="local",
+        host="http://localhost:8000",
+        api_key="k",
+    )
+
+    result = CliRunner().invoke(main, ["auth", "token", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"host": "local", "token": "k"}
+
+
+def test_auth_export_json_is_an_object(tmp_path, monkeypatch):
+    _write_host(
+        tmp_path,
+        monkeypatch,
+        name="local",
+        kind="local",
+        host="http://localhost:8000",
+        api_key="k",
+    )
+
+    result = CliRunner().invoke(main, ["auth", "export", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"OH_HOST": "local", "OH_TOKEN": "k"}
+
+
+def test_guard_secret_refuses_a_terminal(monkeypatch):
+    from oh.cli import common
+
+    monkeypatch.setattr(common.sys, "stdout", SimpleNamespace(isatty=lambda: True))
+
+    with pytest.raises(common.UsageError) as exc:
+        common.guard_secret()
+    assert "--force" in str(exc.value)
+
+    common.guard_secret(force=True)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["auth", "token"],
+        ["auth", "export"],
+        ["llm", "key"],
+        ["llm", "rotate"],
+        ["llm", "export"],
+    ],
+)
+def test_credential_commands_offer_force(args):
+    result = CliRunner().invoke(main, [*args, "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "--force" in result.output
+
+
+class _ApiResponse:
+    """The slice of `httpx.Response` that `oh api` reads."""
+
+    def __init__(self, payload=None, text=""):
+        self.payload = payload
+        self.text = text
+
+    def json(self):
+        if self.payload is None:
+            raise ValueError("not JSON")
+        return self.payload
+
+
+def _api_harness(monkeypatch, *, payload=None, text=None):
+    """Point `oh api` at a fake target that records requests."""
+    from oh import targets as targets_mod
+    from oh.cli import dev
+
+    seen = []
+
+    class FakeSandbox:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def _request(self, method, path, json_body=None):
+            seen.append(("sandbox", method, path, json_body))
+            return _ApiResponse(payload, text or "")
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value, max_scan=500):
+            return value
+
+        def _request(self, method, path, json_body=None):
+            seen.append(("app", method, path, json_body))
+            return _ApiResponse(payload, text or "")
+
+        def sandbox(self, conversation_id):
+            return FakeSandbox()
+
+    monkeypatch.setattr(
+        dev, "load_resolved", lambda host_arg: SimpleNamespace(host=object(), source="test")
+    )
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeTarget())
+    return seen
+
+
+def test_api_calls_the_app_plane_and_prints_json(monkeypatch):
+    seen = _api_harness(monkeypatch, payload={"login": "me"})
+
+    result = CliRunner().invoke(main, ["api", "/api/v1/users/me"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"login": "me"}
+    assert seen == [("app", "GET", "/api/v1/users/me", None)]
+
+
+def test_api_sends_a_body_and_method(monkeypatch):
+    seen = _api_harness(monkeypatch, payload={"ok": True})
+
+    result = CliRunner().invoke(
+        main, ["api", "/api/v1/things", "-X", "POST", "-d", '{"name": "x"}']
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == [("app", "POST", "/api/v1/things", {"name": "x"})]
+
+
+def test_api_can_target_the_sandbox_plane(monkeypatch):
+    seen = _api_harness(monkeypatch, payload=[])
+
+    result = CliRunner().invoke(
+        main, ["api", "/api/conversations/c1/events", "--plane", "sandbox", "--conv", "c1"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == [("sandbox", "GET", "/api/conversations/c1/events", None)]
+
+
+def test_api_echoes_a_non_json_response(monkeypatch):
+    _api_harness(monkeypatch, text="plain text")
+
+    result = CliRunner().invoke(main, ["api", "/api/v1/raw"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "plain text"
+
+
+def test_api_rejects_a_path_without_a_leading_slash(monkeypatch):
+    _api_harness(monkeypatch, payload={})
+
+    result = CliRunner().invoke(main, ["api", "api/v1/users/me"])
+
+    assert result.exit_code == 2
+    assert "must start with" in result.output
+
+
+def test_parse_when_relative_and_iso():
+    from datetime import datetime, timezone
+
+    from oh.cli import UsageError
+    from oh.cli.common import parse_when
+
+    week_ago = parse_when("7d")
+    assert week_ago is not None
+    assert 6 < (datetime.now(timezone.utc) - week_ago).total_seconds() / 86400 < 8
+
+    assert parse_when("2026-12-01T10:00:00Z") == datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    # a naive date is treated as UTC
+    assert parse_when("2026-12-01").tzinfo is not None
+    assert parse_when(None) is None
+
+    with pytest.raises(UsageError):
+        parse_when("yesterday-ish")
+
+
+def test_bad_tag_filter_is_a_usage_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+
+    result = CliRunner().invoke(main, ["conv", "list", "--tag", "broken"])
+
+    assert result.exit_code == 2
+    assert "KEY=VALUE" in result.output
+
+
+def _fake_target(monkeypatch, target):
+    """Point every CLI command at `target`, wherever the command lives.
+
+    Each module binds `load_resolved` itself (`from .common import load_resolved`),
+    so patching one module leaves the others reading the real config. Discover
+    them instead of listing them, so moving a command cannot silently un-patch it.
+    """
+    import importlib
+    import pkgutil
+
+    from oh import targets as targets_mod
+    from oh.cli import __path__ as cli_path
+
+    def resolved(_arg):
+        return SimpleNamespace(host=object())
+
+    patched = 0
+    for info in pkgutil.iter_modules(cli_path):
+        module = importlib.import_module(f"oh.cli.{info.name}")
+        if hasattr(module, "load_resolved"):
+            monkeypatch.setattr(module, "load_resolved", resolved)
+            patched += 1
+    assert patched >= 5, patched
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: target)
+
+
+def test_conv_send_reports_when_it_started(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        host = SimpleNamespace(name="cloud")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return value
+
+        def get(self, conversation_id):
+            return Conversation(id=conversation_id)
+
+        def send(self, conversation_id, message, run=True, on_start=None):
+            if on_start:
+                on_start()
+            return True
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    human = CliRunner().invoke(main, ["conv", "send", "c" * 32, "-t", "hi"])
+    assert human.exit_code == 0, human.output
+    assert "started first" in human.output
+
+    machine = CliRunner().invoke(main, ["conv", "send", "c" * 32, "-t", "hi", "--json"])
+    assert machine.exit_code == 0, machine.output
+    assert '"started": true' in machine.output
+
+
+def test_conv_delete_sends_a_sandbox_id_to_oh_sandbox(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def _scan_prefix(self, prefix, max_scan, params=None):
+            return [], 5  # nothing matches a sandbox id
+
+        def delete(self, conversation_id):  # pragma: no cover - must not be reached
+            raise AssertionError("delete must not run for an unknown id")
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "delete", "3RJQQE41sPjfTcI9JBXAXg", "--yes"])
+
+    assert result.exit_code == 2
+    assert "sandbox ids go to `oh sandbox`" in result.output
+
+
+def test_conv_pause_reports_a_no_op_as_a_warning(monkeypatch):
+    from oh.targets import LifecycleOutcome
+
+    class FakeTarget(_FakeTargetBase):
+        host = SimpleNamespace(name="local")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return value
+
+        def get(self, conversation_id):
+            return Conversation(id=conversation_id, status="finished")
+
+        def pause(self, conversation_id):
+            return LifecycleOutcome(False, "nothing to pause: the conversation is finished")
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "pause", "c" * 32])
+    assert result.exit_code == 0, result.output
+    assert "nothing to pause" in result.output
+    assert "✓" not in result.output
+
+    machine = CliRunner().invoke(main, ["conv", "pause", "c" * 32, "--json"])
+    assert machine.exit_code == 0, machine.output
+    assert '"effective": false' in machine.output
+
+
+def test_conv_pause_reports_a_pending_pause_truthfully(monkeypatch):
+    from oh.targets import LifecycleOutcome
+
+    class FakeTarget(_FakeTargetBase):
+        host = SimpleNamespace(name="local")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return value
+
+        def get(self, conversation_id):
+            return Conversation(id=conversation_id, status="running")
+
+        def pause(self, conversation_id):
+            return LifecycleOutcome(True, "the current step finishes first")
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "pause", "c" * 32])
+    assert result.exit_code == 0, result.output
+    assert "paused" in result.output
+    assert "the current step finishes first" in result.output
+
+
+def test_conv_pause_sends_a_sandbox_id_to_oh_sandbox(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def _scan_prefix(self, prefix, max_scan, params=None):
+            return [], 5  # nothing matches a sandbox id
+
+        def pause(self, conversation_id):  # pragma: no cover - must not be reached
+            raise AssertionError("pause must not run for an unknown id")
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "pause", "3RJQQE41sPjfTcI9JBXAXg"])
+
+    assert result.exit_code == 2
+    assert "sandbox ids go to `oh sandbox`" in result.output
+
+
+def test_conv_pause_interrupt_flag_switches_to_the_interrupt_route(monkeypatch):
+    from oh.targets import LifecycleOutcome
+
+    calls = []
+
+    class FakeTarget(_FakeTargetBase):
+        host = SimpleNamespace(name="local")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return value
+
+        def get(self, conversation_id):
+            return Conversation(id=conversation_id, status="running")
+
+        def pause(self, conversation_id):  # pragma: no cover - the flag must switch verbs
+            raise AssertionError("--interrupt must not call pause")
+
+        def interrupt(self, conversation_id):
+            calls.append(conversation_id)
+            return LifecycleOutcome(True)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "pause", "c" * 32, "--interrupt"])
+    assert result.exit_code == 0, result.output
+    assert calls == ["c" * 32]
+    assert "interrupted" in result.output
+
+    machine = CliRunner().invoke(main, ["conv", "pause", "c" * 32, "--interrupt", "--json"])
+    assert machine.exit_code == 0, machine.output
+    assert '"action": "interrupt"' in machine.output
+
+
+def test_conv_new_creates_a_conversation(monkeypatch):
+    """`new` creates; `start` is the pod verb, so the two must not collide."""
+    from oh.cli import conv_actions
+    from oh.targets import StartResult
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        host = SimpleNamespace(name="cloud")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def create(self, message, **kwargs):
+            seen["message"] = message
+            return StartResult(
+                task={"id": "task1", "status": "READY"},
+                conversation=Conversation(id="abc123", title="Hi"),
+            )
+
+    _fake_target(monkeypatch, FakeTarget())
+    monkeypatch.setattr(
+        conv_actions,
+        "load_resolved",
+        lambda arg: SimpleNamespace(host=SimpleNamespace(kind="cloud")),
+    )
+
+    result = CliRunner().invoke(main, ["conv", "new", "-t", "do the thing"])
+    assert result.exit_code == 0, result.output
+    assert seen["message"] == "do the thing"
+    assert "abc123" in result.output
+
+
+def test_conv_stop_on_a_local_host_points_at_pause(monkeypatch):
+    from oh.errors import InvalidArgument
+
+    class FakeTarget(_FakeTargetBase):
+        host = SimpleNamespace(name="local")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return value
+
+        def get(self, conversation_id):
+            return Conversation(id=conversation_id)
+
+        def stop(self, conversation_id):
+            raise InvalidArgument(
+                "local conversations have no sandbox to stop; use `oh conv pause`"
+            )
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "stop", "c" * 32])
+
+    assert result.exit_code == 2
+    assert "oh conv pause" in result.output
+
+
+def test_conv_list_hints_when_rows_remain_beyond_the_window(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return [Conversation(id=f"{i}" * 32, title=f"c{i}") for i in range(2)]
+
+        def count(self, filters):
+            return 143
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--limit", "2"])
+
+    assert result.exit_code == 0, result.output
+    # A blank line separates the table from the hint.
+    assert "\n\nshowing 2 of 143 total" in result.output
+    assert "raise --limit to 143" in result.output
+
+
+def test_conv_list_colours_the_status_column(monkeypatch):
+    from io import StringIO
+
+    from rich.console import Console
+
+    from oh import ui
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return [Conversation(id="c1" * 16, title="busy", status="running")]
+
+        def count(self, filters):
+            return 1
+
+    _fake_target(monkeypatch, FakeTarget())
+    out = StringIO()
+    monkeypatch.setattr(
+        ui, "console", Console(width=120, file=out, force_terminal=True, no_color=False)
+    )
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "\x1b[32mrunning" in out.getvalue()
+
+    # `--json` is for pipelines: it never carries escape sequences.
+    machine = CliRunner().invoke(main, ["conv", "list", "--json"])
+    assert "\x1b[" not in machine.stdout
+
+
+def test_conv_list_json_reports_truncation_in_the_payload(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return [Conversation(id="c1" * 16, title="only")]
+
+        def count(self, filters):
+            return 99
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--json", "--limit", "1"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert [item["id"] for item in payload["conversations"]] == ["c1" * 16]
+    assert payload["limit"] == 1
+    assert payload["total"] == 99
+    assert payload["truncated"] is True
+    assert result.stderr == ""  # nothing for a pipeline to trip over
+
+
+def test_conv_list_silent_when_the_window_covers_everything(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return [Conversation(id="c1" * 16, title="only")]
+
+        def count(self, filters):
+            return 1
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "raise --limit" not in result.output
+    assert "raise --limit" not in result.stderr
+
+
+def test_conv_list_passes_metadata_filters(monkeypatch):
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            seen["limit"] = limit
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "conv",
+            "list",
+            "--title-contains",
+            "squash",
+            "--tag",
+            "team=platform",
+            "--status",
+            "running",
+            "--since",
+            "7d",
+            "--limit",
+            "5",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    filters = seen["filters"]
+    assert filters.title_contains == "squash"
+    assert filters.tags == {"team": "platform"}
+    assert filters.status == "running"
+    assert filters.since is not None
+    assert seen["limit"] == 5
+
+
+def test_conv_find_prints_matches(monkeypatch):
+    from oh.targets import Conversation, MessageMatches
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            assert limit == 30  # default --scan caps the candidates
+            return [
+                Conversation(id="c1" * 16, title="Squash work", updated_at="2026-12-18T21:00:00Z"),
+                Conversation(id="c2" * 16, title="Unrelated", updated_at="2026-12-17T09:00:00Z"),
+            ]
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            assert text == "squash"
+            if conversation_id.startswith("c1"):
+                event = {
+                    "kind": "MessageEvent",
+                    "llm_message": {"content": [{"type": "text", "text": "squash them all"}]},
+                }
+                return MessageMatches(2, [event])
+            return MessageMatches(0)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash"])
+
+    assert result.exit_code == 0, result.output
+    assert "2 matches" in result.output
+    assert "c1c1c1c1" in result.output
+    assert "Squash work" in result.output
+    assert "squash them all" in result.output
+    assert "c2c2c2c2" not in result.output
+
+
+def test_conv_find_reports_a_partial_scan(monkeypatch):
+    """With more conversations than --scan, say how many were left unsearched."""
+    from oh.targets import Conversation, MessageMatches
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            assert limit == 30
+            return [Conversation(id="c1" * 16, title="Squash work")]
+
+        def count(self, filters):
+            return 143
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(0)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash"])
+
+    assert result.exit_code == 0, result.output
+    assert "searched 1 of 143 conversations" in result.output
+    assert "raise --scan to 143" in result.output
+
+
+def test_conv_find_json_carries_the_scan_coverage(monkeypatch):
+    from oh.targets import Conversation, MessageMatches
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            return [Conversation(id="c1" * 16, title="Squash work")]
+
+        def count(self, filters):
+            return 143
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(0)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["scanned"] == 1
+    assert payload["total"] == 143
+    assert payload["truncated"] is True
+    assert result.stderr == ""
+
+
+def test_conv_find_scan_zero_walks_every_conversation(monkeypatch):
+    from oh.targets import MessageMatches
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            assert limit is None  # --scan 0 means no cap
+            return []
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(0)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash", "--scan", "0"])
+
+    assert result.exit_code == 0, result.output
+
+
+def test_conv_find_reports_no_hits(monkeypatch):
+    from oh.targets import Conversation, MessageMatches
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            return [Conversation(id="c1" * 16, title="Something")]
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(0)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "missing"])
+
+    assert result.exit_code == 0, result.output
+    assert "no message matched 'missing'" in result.output
+
+
+def test_conv_list_passes_tag_and_automation_filters(monkeypatch):
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "conv",
+            "list",
+            "--has-tag",
+            "pinned",
+            "--without-tag",
+            "archived",
+            "--no-automations",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    filters = seen["filters"]
+    assert filters.has_tags == ("pinned",)
+    assert filters.without_tags == ("archived",)
+    assert filters.automations is False
+
+
+def test_conv_list_automations_flag_defaults_to_no_filter(monkeypatch):
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["filters"].automations is None
+    assert seen["filters"].empty
+
+
+def test_conv_find_passes_tag_and_automation_filters(monkeypatch):
+    from oh.targets import Conversation, MessageMatches
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return [Conversation(id="c1" * 16, title="t")]
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(1, [])
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(
+        main, ["conv", "find", "x", "--without-tag", "archived", "--automations"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["filters"].without_tags == ("archived",)
+    assert seen["filters"].automations is True
+
+
+def test_conv_list_passes_archived_flag(monkeypatch):
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--archived"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["filters"].archived is True
+
+
+def test_conv_list_defaults_to_every_partition(monkeypatch):
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["filters"].archived is None
+
+
+def test_conv_list_active_flag(monkeypatch):
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--active"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["filters"].archived is False
+
+
+def test_conv_list_rejects_active_with_archived():
+    result = CliRunner().invoke(main, ["conv", "list", "--active", "--archived"])
+
+    assert result.exit_code == 2
+    assert "mutually exclusive" in result.output
+
+
+def _list_with(monkeypatch, items, *, has_sandboxes=False):
+
+    class FakeTarget(_FakeTargetBase):
+        HAS_SANDBOXES = has_sandboxes
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            return items
+
+        def count(self, filters):
+            return len(items)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+
+def test_conv_list_shows_archived_in_status_column(monkeypatch):
+    """The UI archives by tag; those rows must not read as their stale status."""
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Old work",
+        status="paused",
+        updated_at="2026-12-19T15:55:18Z",
+        tags={"archived": "true"},
+    )
+    _list_with(monkeypatch, [item])
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "archived" in result.output
+    assert "paused" not in result.output
+
+
+@pytest.mark.parametrize(
+    "args", [["conv", "list"], ["conv", "find", "text"], ["sandbox", "list"]], ids=str
+)
+def test_list_commands_default_to_30(args):
+    """gh's default for list commands is 30; one convention across the CLI."""
+    result = CliRunner().invoke(main, [*args, "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "[default: 30" in result.output
+    assert "x>=1" in result.output  # 0 rows is a usage error, not an empty table
+
+
+def test_list_commands_reject_limit_zero():
+    """`--limit 0` used to print nothing and exit 0; it is a usage error now."""
+    for args in (["conv", "list"], ["conv", "find", "text"], ["sandbox", "list"]):
+        result = CliRunner().invoke(main, [*args, "--limit", "0"])
+
+        assert result.exit_code == 2, result.output
+        assert "x>=1" in result.output
+
+
+def test_cloud_list_folds_a_stopped_sandbox_into_status(monkeypatch):
+    """One STATUS column: the agent's state, else the sandbox's, in our words.
+
+    The app server calls a stopped sandbox PAUSED; the CLI says stopped, because
+    "paused" here means a paused agent loop (`oh conv pause`).
+    """
+    item = Conversation(
+        id="baa56c43" + "0" * 24,
+        title="Initial Greeting",
+        status=None,
+        sandbox_status="PAUSED",
+        updated_at="2026-12-19T16:26:33Z",
+    )
+    _list_with(monkeypatch, [item], has_sandboxes=True)
+
+    result = CliRunner().invoke(main, ["conv", "list", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    assert "SANDBOX" not in result.output
+    assert "stopped" in result.output
+    assert "paused" not in result.output
+
+
+def test_cloud_list_prefers_the_live_status_over_the_sandbox(monkeypatch):
+    item = Conversation(
+        id="baa56c43" + "0" * 24,
+        title="Initial Greeting",
+        status="finished",
+        sandbox_status="PAUSED",
+        updated_at="2026-12-19T16:26:33Z",
+    )
+    _list_with(monkeypatch, [item], has_sandboxes=True)
+
+    result = CliRunner().invoke(main, ["conv", "list", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    assert "finished" in result.output
+    assert "stopped" not in result.output
+
+
+def test_cloud_list_calls_a_missing_sandbox_archived(monkeypatch):
+    item = Conversation(
+        id="68c7d7ad" + "0" * 24,
+        title="Old work",
+        status=None,
+        sandbox_status="MISSING",
+        updated_at="2026-08-01T23:43:00Z",
+    )
+    _list_with(monkeypatch, [item], has_sandboxes=True)
+
+    result = CliRunner().invoke(main, ["conv", "list", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    assert "archived" in result.output
+    assert "missing" not in result.output
+
+
+@pytest.mark.parametrize("args", [["conv", "list"], ["conv", "list", "--wide"]], ids=str)
+def test_local_list_has_no_sandbox_column(monkeypatch, args):
+    """Local conversations have no sandbox; STATUS is their execution status."""
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Local work",
+        status="running",
+        workspace="/tmp/ws",
+        updated_at="2026-12-19T15:55:18Z",
+    )
+    _list_with(monkeypatch, [item], has_sandboxes=False)
+
+    result = CliRunner().invoke(main, args)
+
+    assert result.exit_code == 0, result.output
+    assert "SANDBOX" not in result.output
+    assert "running" in result.output
+
+
+def test_conv_show_labels_tag_archiving(monkeypatch):
+
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Old work",
+        status="paused",
+        tags={"archived": "true"},
+    )
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return item.id
+
+        def get(self, conversation_id):
+            return item
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "show", "abc12345"])
+
+    assert result.exit_code == 0, result.output
+    assert "archived: yes (tag)" in result.output
+
+
+def _show_with(monkeypatch, item, *, has_sandboxes):
+    class FakeTarget(_FakeTargetBase):
+        HAS_SANDBOXES = has_sandboxes
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return item.id
+
+        def get(self, conversation_id):
+            return item
+
+    _fake_target(monkeypatch, FakeTarget())
+    return CliRunner().invoke(main, ["conv", "show", item.id[:8]])
+
+
+def test_conv_show_folds_a_stopped_sandbox_into_status(monkeypatch):
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Work",
+        status=None,
+        sandbox_status="PAUSED",
+        sandbox_id="sb1",
+    )
+
+    result = _show_with(monkeypatch, item, has_sandboxes=True)
+
+    assert result.exit_code == 0, result.output
+    assert "- status: stopped" in result.output
+    # The sandbox row keeps the id, which is what `oh sandbox` takes.
+    assert "- sandbox: stopped (sb1)" in result.output
+    assert "paused" not in result.output
+
+
+def test_conv_show_on_local_has_no_sandbox_row(monkeypatch):
+    item = Conversation(id="abc12345" + "0" * 24, title="Work", status="finished")
+
+    result = _show_with(monkeypatch, item, has_sandboxes=False)
+
+    assert result.exit_code == 0, result.output
+    assert "- status: finished" in result.output
+    assert "sandbox" not in result.output
+
+
+def test_conv_list_keeps_real_status_for_active_rows(monkeypatch):
+    item = Conversation(
+        id="def12345" + "0" * 24,
+        title="Live work",
+        status="running",
+        updated_at="2026-12-19T15:55:18Z",
+    )
+    _list_with(monkeypatch, [item])
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "running" in result.output
+    assert "archived" not in result.output
+
+
+def test_conv_list_marks_archived_when_status_column_hidden(monkeypatch):
+    from rich.console import Console
+
+    from oh import ui
+
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Old work",
+        status="paused",
+        updated_at="2026-12-19T15:55:18Z",
+        tags={"archived": "true"},
+    )
+    _list_with(monkeypatch, [item])
+    # The table drops STATUS below 70 columns, so the marker falls back to the title.
+    monkeypatch.setattr(ui, "console", Console(width=60))
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "Old work (archived)" in result.output
+    assert "STATUS" not in result.output
+
+
+def test_conv_find_marks_archived_conversations(monkeypatch):
+    from oh.targets import MessageMatches
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            return [
+                Conversation(
+                    id="c1" * 16,
+                    title="Old work",
+                    updated_at="2026-12-18T21:00:00Z",
+                    tags={"archived": "true"},
+                )
+            ]
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            event = {
+                "kind": "MessageEvent",
+                "llm_message": {"content": [{"type": "text", "text": "squash them all"}]},
+            }
+            return MessageMatches(1, [event])
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash"])
+
+    assert result.exit_code == 0, result.output
+    assert "Old work (archived)" in result.output
+
+
+def test_status_reports_an_unreachable_host_cleanly(monkeypatch):
+    """A down host is one line of prose, not an httpx traceback."""
+    from oh import auth as authlib
+    from oh.cli import status
+
+    host = SimpleNamespace(name="dead", kind="local", host="http://127.0.0.1:9")
+    monkeypatch.setattr(
+        status, "load_resolved", lambda arg: SimpleNamespace(host=host, source="test")
+    )
+
+    def boom(_host):
+        raise targets_mod.TargetError("cannot reach http://127.0.0.1:9")
+
+    monkeypatch.setattr(authlib, "verify", boom)
+
+    result = CliRunner().invoke(main, ["status"])
+
+    assert result.exit_code == 1
+    assert "dead: cannot reach http://127.0.0.1:9" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_status_json_reports_a_down_host_and_still_emits_a_payload(monkeypatch):
+    from oh import auth as authlib
+    from oh.cli import status
+
+    host = SimpleNamespace(name="dead", kind="local", host="http://127.0.0.1:9")
+    monkeypatch.setattr(
+        status, "load_resolved", lambda arg: SimpleNamespace(host=host, source="test")
+    )
+
+    def boom(_host):
+        raise targets_mod.TargetError("cannot reach http://127.0.0.1:9")
+
+    monkeypatch.setattr(authlib, "verify", boom)
+
+    result = CliRunner().invoke(main, ["status", "--json"])
+
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["host"] == "dead"
+    assert "cannot reach" in payload["error"]
+
+
+def test_status_maps_a_rejected_credential_to_the_auth_exit_code(monkeypatch):
+    from oh import auth as authlib
+    from oh.cli import status
+
+    host = SimpleNamespace(name="cloudy", kind="cloud", host="https://app.example")
+    monkeypatch.setattr(
+        status, "load_resolved", lambda arg: SimpleNamespace(host=host, source="test")
+    )
+
+    def boom(_host):
+        raise targets_mod.AuthRejected("401 unauthorized")
+
+    monkeypatch.setattr(authlib, "verify", boom)
+
+    result = CliRunner().invoke(main, ["status"])
+
+    assert result.exit_code == 4
+    assert "cloudy: 401 unauthorized" in result.output
+
+
+def test_ambiguous_id_lists_the_candidates(monkeypatch):
+    from oh.targets import AmbiguousId
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            raise AmbiguousId(
+                value,
+                [
+                    Conversation(id="a" * 32, title="First candidate"),
+                    Conversation(id="b" * 32, title="Second candidate"),
+                ],
+            )
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "show", "abcd"])
+
+    assert result.exit_code == 2, result.output
+    assert "First candidate" in result.output
+    assert "Second candidate" in result.output
+    assert "use a longer prefix" in result.output
+
+
+def test_ambiguous_id_json_keeps_stdout_machine_readable(monkeypatch):
+    from oh.targets import AmbiguousId
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            raise AmbiguousId(value, [Conversation(id="a" * 32, title="Only candidate")])
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "show", "abcd", "--json"])
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    # The payload is the first stderr line; click appends its own Error: line.
+    payload = json.loads(result.stderr.splitlines()[0])
+    assert payload["prefix"] == "abcd"
+    assert payload["matches"][0]["title"] == "Only candidate"
+
+
+def test_table_escapes_markup_from_the_server(monkeypatch):
+    from io import StringIO
+
+    from rich.console import Console
+
+    from oh import ui
+
+    buf = StringIO()
+    monkeypatch.setattr(ui, "console", Console(file=buf, width=80, no_color=True))
+
+    ui.table([ui.Col("TITLE")], [["[bold red]not markup[/]"]])
+
+    assert "[bold red]not markup[/]" in buf.getvalue()
+
+
+def test_renderer_escapes_an_error_event_detail():
+    from io import StringIO
+
+    from rich.console import Console
+
+    from oh import render
+
+    buf = StringIO()
+    renderer = render.ConversationRenderer(console=Console(file=buf, width=100, no_color=True))
+
+    renderer.render([{"kind": "ErrorEvent", "detail": "[not-a-tag] boom"}])
+
+    assert "[not-a-tag] boom" in buf.getvalue()
+
+
+def _logs_event(kind, *, source="agent", tool=None, action=None, observation=None, id="e", **extra):
+    event = {"kind": kind, "id": id, "source": source, "timestamp": "2026-12-19T10:00:00"}
+    if tool:
+        event["tool_name"] = tool
+    if action is not None:
+        event["action"] = action
+    if observation is not None:
+        event["observation"] = observation
+    event.update(extra)
+    return event
+
+
+def _terminal_command(command="ls -la", output="file1\nfile2", id="t1"):
+    return [
+        _logs_event(
+            "ActionEvent",
+            tool="terminal",
+            action={"kind": "TerminalAction", "command": command},
+            id=id,
+        ),
+        _logs_event(
+            "ObservationEvent",
+            source="environment",
+            tool="terminal",
+            observation={
+                "kind": "TerminalObservation",
+                "exit_code": 0,
+                "content": [{"type": "text", "text": output}],
+            },
+            id=id + "-obs",
+        ),
+    ]
+
+
+class _LogsTarget(_FakeTargetBase):
+    """Serves event pages and records the filters the command asked for.
+
+    Like the cloud API, it ignores `source` unless a test opts in: the command
+    must filter client-side on every plane.
+    """
+
+    def __init__(self, pages, *, honour_source=False):
+        super().__init__()
+        self.pages = pages
+        self.calls = []
+        self.honour_source = honour_source
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def resolve_id(self, value):
+        return "c1" * 16
+
+    def events_page(
+        self,
+        conversation_id,
+        *,
+        limit=100,
+        kind=None,
+        source=None,
+        sort_order=None,
+        page_id=None,
+    ):
+        self.calls.append(
+            {
+                "limit": limit,
+                "kind": kind,
+                "source": source,
+                "sort_order": sort_order,
+                "page_id": page_id,
+            }
+        )
+        index = int(page_id or 0)
+        batch = self.pages[index] if index < len(self.pages) else []
+        if self.honour_source and source:
+            batch = [event for event in batch if event.get("source") == source]
+        next_page = str(index + 1) if index + 1 < len(self.pages) else None
+        return batch[:limit], next_page
+
+
+def test_conv_logs_renders_messages(monkeypatch):
+    target = _LogsTarget(
+        [
+            [
+                {
+                    "kind": "MessageEvent",
+                    "source": "user",
+                    "llm_message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "hello from the log"}],
+                    },
+                }
+            ]
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1"])
+
+    assert result.exit_code == 0, result.output
+    assert "hello from the log" in result.output
+
+
+def test_conv_logs_tool_filter_takes_comma_lists_and_repeats(monkeypatch):
+    target = _LogsTarget(
+        [
+            [
+                _logs_event(
+                    "ActionEvent",
+                    tool="terminal",
+                    action={"kind": "TerminalAction", "command": "ls"},
+                ),
+                _logs_event("ActionEvent", tool="file_editor", action={"kind": "FileEditorAction"}),
+                _logs_event(
+                    "ActionEvent", tool="task_tracker", action={"kind": "TaskTrackerAction"}
+                ),
+                _logs_event("ActionEvent", tool="browser", action={"kind": "BrowserAction"}),
+            ]
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "conv",
+            "logs",
+            "c1",
+            "--raw",
+            "--from-start",
+            "--tool",
+            "terminal,file_editor",
+            "--tool",
+            "task_tracker",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("ActionEvent") == 3
+    assert "BrowserAction" not in result.output
+
+
+def test_conv_logs_unknown_tool_is_not_rejected(monkeypatch):
+    """Tool names are free-form: a hard-coded list would reject valid tools."""
+    target = _LogsTarget(
+        [
+            [
+                _logs_event(
+                    "ActionEvent",
+                    tool="terminal",
+                    action={"kind": "TerminalAction", "command": "ls"},
+                )
+            ]
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--tool", "brand_new_tool"])
+
+    assert result.exit_code == 0, result.output
+    assert "no events from tool brand_new_tool" in result.output
+    assert "tools in the scanned window: terminal" in result.output
+
+
+def test_conv_logs_kind_filter_hints_at_tool(monkeypatch):
+    """`--kind TerminalAction` matches nothing; say what to use instead."""
+    target = _LogsTarget([[]])
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--kind", "TerminalAction"])
+
+    assert result.exit_code == 0, result.output
+    assert "no events of kind TerminalAction" in result.output
+    assert "--tool" in result.output
+
+
+def test_conv_logs_kind_takes_a_list_and_filters_client_side(monkeypatch):
+    """ActionEvent + ObservationEvent = steps only, without the chatter."""
+    target = _LogsTarget(
+        [
+            [
+                _logs_event(
+                    "MessageEvent",
+                    source="user",
+                    llm_message={"role": "user", "content": [{"type": "text", "text": "chatter"}]},
+                ),
+                *_terminal_command(),
+            ]
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(
+        main,
+        ["conv", "logs", "c1", "--raw", "--from-start", "--kind", "ActionEvent,ObservationEvent"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "ActionEvent" in result.output and "ObservationEvent" in result.output
+    assert "MessageEvent" not in result.output
+    # The events API takes one kind; a list must not be pushed down as one.
+    assert target.calls[0]["kind"] is None
+
+
+def test_conv_logs_single_kind_is_pushed_down(monkeypatch):
+    target = _LogsTarget([[_logs_event("ActionEvent", tool="terminal")]])
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--kind", "ActionEvent"])
+
+    assert result.exit_code == 0, result.output
+    assert target.calls[0]["kind"] == "ActionEvent"
+
+
+def test_conv_logs_expand_shows_a_preview_and_double_expand_shows_all(monkeypatch):
+    output = "\n".join(f"line {n}" for n in range(1, 11))
+    target = _LogsTarget([_terminal_command(output=output)])
+    _fake_target(monkeypatch, target)
+
+    preview = CliRunner().invoke(
+        main, ["conv", "logs", "c1", "--tool", "terminal", "-x", "--from-start"]
+    )
+    full = CliRunner().invoke(
+        main, ["conv", "logs", "c1", "--tool", "terminal", "-xx", "--from-start"]
+    )
+
+    assert preview.exit_code == 0, preview.output
+    assert "line 6" in preview.output
+    assert "more lines" in preview.output
+    assert "line 10" not in preview.output
+
+    assert full.exit_code == 0, full.output
+    assert "line 10" in full.output
+    assert "more lines" not in full.output
+
+
+class _FollowTarget(_LogsTarget):
+    """The first call is the history window; later calls are the stream."""
+
+    def __init__(self, initial, later):
+        super().__init__([initial])
+        self.later = later
+        self.follow_calls = 0
+
+    def events_page(self, *args, **kwargs):
+        self.follow_calls += 1
+        if self.follow_calls == 1:
+            return super().events_page(*args, **kwargs)
+        return self.later, None
+
+
+def _one_poll(monkeypatch):
+    """Let the follow loop poll once, then stop it as Ctrl-C would."""
+    polls = {"n": 0}
+
+    def sleep(_seconds):
+        polls["n"] += 1
+        if polls["n"] > 1:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("time.sleep", sleep)
+
+
+def test_conv_logs_follow_keeps_the_view_at_full_output(monkeypatch):
+    output = "\n".join(f"line {n}" for n in range(1, 11))
+    target = _FollowTarget([], _terminal_command(command="make test", output=output))
+    _fake_target(monkeypatch, target)
+    _one_poll(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "-f"])
+
+    assert result.exit_code == 0, result.output
+    assert "Ran `make test`" in result.output
+    assert "line 10" in result.output
+    assert "more lines" not in result.output
+
+
+def test_conv_logs_follow_honours_an_explicit_preview(monkeypatch):
+    output = "\n".join(f"line {n}" for n in range(1, 11))
+    target = _FollowTarget([], _terminal_command(output=output))
+    _fake_target(monkeypatch, target)
+    _one_poll(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "-f", "-x"])
+
+    assert result.exit_code == 0, result.output
+    assert "more lines" in result.output
+    assert "line 10" not in result.output
+
+
+def test_conv_logs_follow_raw_still_streams_event_lines(monkeypatch):
+    target = _FollowTarget([], _terminal_command())
+    _fake_target(monkeypatch, target)
+    _one_poll(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "-f", "--raw"])
+
+    assert result.exit_code == 0, result.output
+    assert "ActionEvent" in result.output and "ObservationEvent" in result.output
+    assert "Ran `" not in result.output
+
+
+def test_conv_logs_follow_ignores_events_older_than_the_window(monkeypatch):
+    """A poll page still holds older events; they are not news."""
+    shown = _logs_event(
+        "ActionEvent",
+        tool="terminal",
+        action={"kind": "TerminalAction", "command": "already shown"},
+        id="shown",
+        timestamp="2026-12-19T10:00:05",
+    )
+    older = _logs_event(
+        "ActionEvent",
+        tool="terminal",
+        action={"kind": "TerminalAction", "command": "older than the window"},
+        id="older",
+        timestamp="2026-12-19T10:00:01",
+    )
+    newer = _logs_event(
+        "ActionEvent",
+        tool="terminal",
+        action={"kind": "TerminalAction", "command": "brand new"},
+        id="newer",
+        timestamp="2026-12-19T10:00:09",
+    )
+    target = _FollowTarget([shown], [older, shown, newer])
+    _fake_target(monkeypatch, target)
+    _one_poll(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "-f"])
+
+    assert result.exit_code == 0, result.output
+    assert "brand new" in result.output
+    assert "older than the window" not in result.output
+
+
+def test_conv_logs_limit_counts_matches_not_events(monkeypatch):
+    """`--limit` is matches, not events fetched: page past non-matching events."""
+    target = _LogsTarget(
+        [
+            [_logs_event("MessageEvent", source="user")],
+            _terminal_command(id="b"),
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(
+        main, ["conv", "logs", "c1", "--tool", "terminal", "--limit", "2", "--raw", "--from-start"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("ActionEvent") == 1
+    assert result.output.count("ObservationEvent") == 1
+    assert len(target.calls) == 2, "should page until two matches are found"
+
+
+def test_conv_logs_scan_bound_stops_and_says_so(monkeypatch):
+    target = _LogsTarget(
+        [
+            [_logs_event("MessageEvent", source="user"), *_terminal_command(id="a")],
+            _terminal_command(id="b"),
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(
+        main, ["conv", "logs", "c1", "--tool", "terminal", "--limit", "5", "--scan", "2", "--raw"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "examined 2 event(s) and stopped" in result.output
+    assert len(target.calls) == 1
+
+
+def test_conv_logs_source_filter_is_applied_client_side(monkeypatch):
+    """The cloud API drops unknown filters, so the command must re-check."""
+    target = _LogsTarget(
+        [
+            [
+                _logs_event(
+                    "MessageEvent",
+                    source="agent",
+                    llm_message={
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "from agent"}],
+                    },
+                ),
+                _logs_event(
+                    "MessageEvent",
+                    source="user",
+                    llm_message={
+                        "role": "user",
+                        "content": [{"type": "text", "text": "from user"}],
+                    },
+                ),
+            ]
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(
+        main, ["conv", "logs", "c1", "--source", "agent", "--raw", "--from-start"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "from agent" in result.output
+    assert "from user" not in result.output
+
+
+def test_conv_logs_json_applies_the_filters(monkeypatch):
+    target = _LogsTarget(
+        [
+            [
+                *_terminal_command(),
+                _logs_event("ActionEvent", tool="file_editor", action={"kind": "FileEditorAction"}),
+            ]
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(
+        main, ["conv", "logs", "c1", "--json", "--tool", "terminal", "--from-start"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert {event["tool_name"] for event in json.loads(result.output)} == {"terminal"}
+
+
+def test_conv_open_prints_the_ui_url(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def get(self, conversation_id):
+            return Conversation(id=conversation_id, ui_url="https://app.example/c/1")
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "open", "c1"])
+
+    assert result.exit_code == 0, result.output
+    assert "https://app.example/c/1" in result.output
+
+
+def test_conv_open_vscode_without_a_server_is_a_clean_error(monkeypatch):
+
+    class FakeSandbox:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def vscode_url(self):
+            return None
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def sandbox(self, conversation_id):
+            return FakeSandbox()
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode"])
+
+    assert result.exit_code == 1
+    assert "no VS Code server" in result.output
+
+
+def test_conv_file_put_then_get_round_trips(monkeypatch, tmp_path):
+    from oh.cli import workspace
+
+    stored: dict[str, bytes] = {}
+
+    class FakeSandbox:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def upload_file(self, remote, handle):
+            stored[remote] = handle.read()
+
+        def iter_file(self, remote):
+            yield stored[remote]
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def sandbox(self, conversation_id):
+            return FakeSandbox()
+
+    monkeypatch.setattr(workspace, "load_resolved", lambda arg: SimpleNamespace(host=object()))
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeTarget())
+
+    source = tmp_path / "note.txt"
+    source.write_text("hello file")
+    target_file = tmp_path / "out.txt"
+
+    put = CliRunner().invoke(main, ["conv", "file", "put", "c1", str(source), "/remote/note.txt"])
+    assert put.exit_code == 0, put.output
+    assert stored["/remote/note.txt"] == b"hello file"
+
+    got = CliRunner().invoke(
+        main, ["conv", "file", "get", "c1", "/remote/note.txt", "-o", str(target_file)]
+    )
+    assert got.exit_code == 0, got.output
+    assert target_file.read_bytes() == b"hello file"
+
+
+def test_sandbox_list_shows_rows_and_json(monkeypatch):
+    from oh.cli import sandbox
+
+    class FakeTarget(_FakeTargetBase):
+        def __init__(self):
+            super().__init__()
+            self.host = SimpleNamespace(name="cloudy", kind="cloud", host="https://app.example")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def sandboxes(self, limit=30):
+            return [
+                {
+                    "id": "sb1",
+                    "status": "running",
+                    "sandbox_spec_id": "spec-a",
+                    "from_warm_pool": True,
+                    "created_at": "2026-12-18T21:00:00Z",
+                }
+            ]
+
+    monkeypatch.setattr(
+        sandbox, "load_resolved", lambda arg: SimpleNamespace(host=object(), source="test")
+    )
+    monkeypatch.setattr(sandbox, "cloud_target", lambda resolved, feature: FakeTarget())
+
+    table = CliRunner().invoke(main, ["sandbox", "list"])
+    assert table.exit_code == 0, table.output
+    assert "sb1" in table.output
+    assert "spec-a" in table.output
+
+    as_json = CliRunner().invoke(main, ["sandbox", "list", "--json"])
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.stdout)[0]["id"] == "sb1"
+
+
+def test_sandbox_list_says_stopped_for_a_paused_sandbox(monkeypatch):
+    """The API calls it PAUSED; the table must not reuse the agent-loop word."""
+    from oh.cli import sandbox
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def sandboxes(self, limit=30):
+            return [{"id": "sb2", "status": "PAUSED", "created_at": "2026-12-18T21:00:00Z"}]
+
+    monkeypatch.setattr(
+        sandbox, "load_resolved", lambda arg: SimpleNamespace(host=object(), source="test")
+    )
+    monkeypatch.setattr(sandbox, "cloud_target", lambda resolved, feature: FakeTarget())
+
+    result = CliRunner().invoke(main, ["sandbox", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "stopped" in result.output
+    assert "PAUSED" not in result.output
+    assert "paused" not in result.output
+
+
+def test_conv_delete_without_yes_refuses_when_stdin_is_not_a_tty(monkeypatch):
+    from oh.cli import conv_actions
+
+    deleted: list[str] = []
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def conversation(self, value):
+            return Conversation(id="c1" * 16, title="Doomed")
+
+        def delete(self, conversation_id):
+            deleted.append(conversation_id)
+
+    monkeypatch.setattr(conv_actions, "load_resolved", lambda arg: SimpleNamespace(host=object()))
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "delete", "c1"])
+
+    assert result.exit_code == 2
+    assert "pass --yes" in result.output
+    assert deleted == []
+
+
+def _fake_sandbox_target(monkeypatch, deleted: list[str]):
+    from oh.cli import sandbox
+
+    class FakeTarget:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_sandbox(self, identifier):
+            return "sb1"
+
+        def sandbox_delete(self, sandbox_id):
+            deleted.append(sandbox_id)
+
+    monkeypatch.setattr(
+        sandbox, "load_resolved", lambda arg: SimpleNamespace(host=object(), source="test")
+    )
+    monkeypatch.setattr(sandbox, "cloud_target", lambda resolved, feature: FakeTarget())
+
+
+def test_sandbox_delete_without_yes_refuses_when_stdin_is_not_a_tty(monkeypatch):
+    deleted: list[str] = []
+    _fake_sandbox_target(monkeypatch, deleted)
+
+    result = CliRunner().invoke(main, ["sandbox", "delete", "sb1"])
+
+    assert result.exit_code == 2
+    assert "pass --yes" in result.output
+    assert deleted == []
+
+
+def test_sandbox_delete_with_yes_deletes(monkeypatch):
+    deleted: list[str] = []
+    _fake_sandbox_target(monkeypatch, deleted)
+
+    result = CliRunner().invoke(main, ["sandbox", "delete", "sb1", "--yes", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert deleted == ["sb1"]
+    assert json.loads(result.stdout) == {"sandbox_id": "sb1", "deleted": True}
+
+
+def test_sandbox_stop_needs_no_confirmation(monkeypatch):
+    from oh.cli import sandbox
+
+    stopped: list[str] = []
+
+    class FakeTarget:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_sandbox(self, identifier):
+            return "sb1"
+
+        def sandbox_stop(self, sandbox_id):
+            stopped.append(sandbox_id)
+
+    monkeypatch.setattr(
+        sandbox, "load_resolved", lambda arg: SimpleNamespace(host=object(), source="test")
+    )
+    monkeypatch.setattr(sandbox, "cloud_target", lambda resolved, feature: FakeTarget())
+
+    result = CliRunner().invoke(main, ["sandbox", "stop", "sb1"])
+
+    assert result.exit_code == 0, result.output
+    assert stopped == ["sb1"]
+
+
+def test_secret_unset_without_yes_refuses_before_contacting_the_host(monkeypatch):
+    from oh.cli import resources
+
+    def unreachable(_arg):
+        raise AssertionError("resolved the host before asking for confirmation")
+
+    monkeypatch.setattr(resources, "load_resolved", unreachable)
+
+    result = CliRunner().invoke(main, ["secret", "unset", "OPENAI_API_KEY"])
+
+    assert result.exit_code == 2
+    assert "pass --yes" in result.output
+
+
+def test_status_json_still_emits_a_payload_when_the_host_cannot_be_resolved(monkeypatch):
+    from oh.cli import status
+    from oh.config import ConfigError
+
+    def unresolvable(_arg):
+        raise ConfigError(
+            "http://127.0.0.1:9 answered neither an agent server nor a cloud app server"
+        )
+
+    monkeypatch.setattr(status, "load_resolved", unresolvable)
+
+    result = CliRunner().invoke(main, ["status", "--json"])
+
+    assert result.exit_code == 2
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert "answered neither" in payload["error"]
+
+
+def test_conv_list_does_not_claim_a_total_when_a_filter_runs_client_side(monkeypatch):
+    from oh.targets import Conversation
+
+    class FakeTarget(_FakeTargetBase):
+        # The cloud plane filters titles itself; status stays client-side.
+        SERVER_FILTERS = frozenset({"title_contains"})
+
+        def find(self, filters=None, limit=30):
+            return [Conversation(id="c1", title="Only one")]
+
+        def count(self, filters):
+            return 26
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    local = CliRunner().invoke(main, ["conv", "list", "--status", "running", "--limit", "1"])
+    assert local.exit_code == 0, local.output
+    assert "26 total" not in local.output
+    assert "raise --limit to scan further" in local.output
+
+    server_side = CliRunner().invoke(
+        main, ["conv", "list", "--title-contains", "one", "--limit", "1"]
+    )
+    assert server_side.exit_code == 0, server_side.output
+    assert "showing 1 of 26 total" in server_side.output
+
+
+def test_debug_is_accepted_before_the_group():
+    result = CliRunner().invoke(main, ["--debug", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "Usage:" in result.output
+
+
+def test_a_broken_config_file_is_one_clean_line(tmp_path, monkeypatch):
+    config_dir = tmp_path / "oh"
+    config_dir.mkdir()
+    (config_dir / "config.yml").write_text("hosts: [oops\n")
+    monkeypatch.setenv("OH_CONFIG_DIR", str(config_dir))
+
+    result = CliRunner().invoke(main, ["status"])
+
+    assert result.exit_code == 2
+    assert "cannot parse" in result.output
+    error_lines = [line for line in result.output.splitlines() if line.startswith("Error:")]
+    assert len(error_lines) == 1
+
+
+def test_load_resolved_uses_the_global_host_and_a_command_host_wins(monkeypatch):
+    from oh.cli import common
+    from oh.resolve import Resolved
+
+    seen: list[str | None] = []
+
+    def fake_resolve(config, host_arg=None, client=None):
+        seen.append(host_arg)
+        return Resolved(host=SimpleNamespace(), source="test")
+
+    monkeypatch.setattr(common.cfglib, "load", lambda: object())
+    monkeypatch.setattr(common.resolve, "resolve", fake_resolve)
+
+    with main.make_context("oh", ["--host", "acme"]):
+        common.load_resolved(None)  # the global flag
+        common.load_resolved("other")  # the command's own --host wins
+
+    assert seen == ["acme", "other"]
+
+
+def test_global_host_works_on_a_group_too(monkeypatch):
+    from oh import targets as targets_mod
+    from oh.cli import common
+    from oh.resolve import Resolved
+
+    host = SimpleNamespace(name="acme", kind="cloud", host="http://acme.invalid", account="me")
+    monkeypatch.setattr(common.cfglib, "load", lambda: object())
+    monkeypatch.setattr(
+        common.resolve,
+        "resolve",
+        lambda config, host_arg=None, client=None: Resolved(host=host, source="test"),
+    )
+
+    class FakeTarget(_FakeTargetBase):
+        def find(self, filters=None, limit=30):
+            return []
+
+        def count(self, filters):
+            return 0
+
+    seen: list[str] = []
+    target = FakeTarget()
+
+    def fake_target_for(h, client=None):
+        seen.append(h.name)
+        return target
+
+    monkeypatch.setattr(targets_mod, "target_for", fake_target_for)
+
+    result = CliRunner().invoke(main, ["conv", "--host", "acme", "list", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == ["acme"]
+
+
+def test_global_host_selects_the_host_for_a_command(monkeypatch):
+    from oh.cli import common, status
+    from oh.resolve import Resolved
+
+    host = SimpleNamespace(name="acme", kind="cloud", host="http://acme.invalid", account="me")
+
+    monkeypatch.setattr(common.cfglib, "load", lambda: object())
+    monkeypatch.setattr(
+        common.resolve,
+        "resolve",
+        lambda config, host_arg=None, client=None: Resolved(host=host, source=f"--host {host_arg}"),
+    )
+    monkeypatch.setattr(status.authlib, "verify", lambda h: {"version": "1.2.3", "account": "me"})
+
+    result = CliRunner().invoke(main, ["--host", "acme", "status", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["host"] == "acme"
+    assert payload["source"] == "--host acme"
+
+
+def test_global_host_reaches_auth_login():
+    result = CliRunner().invoke(
+        main, ["--host", "http://127.0.0.1:9", "auth", "login", "--api-key", "k"]
+    )
+
+    assert result.exit_code == 4
+    assert "http://127.0.0.1:9" in result.output
