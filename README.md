@@ -54,6 +54,7 @@ redirects are unaffected.
 # conversations
 oh conv list --status running
 oh conv list --title-contains pagination --tag team=platform --since 7d
+oh conv list --workspace ~/workspace/project   # local: conversations in that directory
 oh conv find "squash all commits"   # which conversation was that?
 oh conv show 68c7d7ad            # short ids expand like git SHAs (and a trailing … is fine)
 oh conv logs 68c7d7ad --json     # raw events for scripts

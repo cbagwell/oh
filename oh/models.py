@@ -159,6 +159,7 @@ class Filters:
 
     status: str | None = None
     repo: str | None = None
+    workspace: str | None = None
     title_contains: str | None = None
     tags: dict[str, str] = field(default_factory=dict)
     since: datetime | None = None
@@ -177,7 +178,7 @@ class Filters:
     def active_fields(self) -> set[str]:
         """Names of the filters that are set, for the per-plane server/client split."""
         active = set()
-        for name in ("status", "repo", "title_contains", "tags", "since", "until"):
+        for name in ("status", "repo", "workspace", "title_contains", "tags", "since", "until"):
             if getattr(self, name):
                 active.add(name)
         if self.has_tags:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1263,10 +1264,11 @@ def test_conv_list_rejects_active_with_archived():
     assert "mutually exclusive" in result.output
 
 
-def _list_with(monkeypatch, items, *, has_sandboxes=False):
+def _list_with(monkeypatch, items, *, has_sandboxes=False, has_repos=False):
 
     class FakeTarget(_FakeTargetBase):
         HAS_SANDBOXES = has_sandboxes
+        HAS_REPOS = has_repos
 
         def __enter__(self):
             return self
@@ -1398,6 +1400,142 @@ def test_local_list_has_no_sandbox_column(monkeypatch, args):
     assert "running" in result.output
 
 
+@pytest.mark.parametrize("args", [["conv", "list"], ["conv", "list", "--wide"]], ids=str)
+def test_conv_list_shows_the_workspace_on_a_plane_without_repos(monkeypatch, args):
+    """A local conversation has a workspace directory, not a repository."""
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Local work",
+        status="finished",
+        workspace="/tmp/ws/proj",
+        updated_at="2026-12-19T15:55:18Z",
+    )
+    _list_with(monkeypatch, [item], has_repos=False)
+
+    result = CliRunner().invoke(main, args)
+
+    assert result.exit_code == 0, result.output
+    assert "WORKSPACE" in result.output
+    assert "REPO" not in result.output
+    assert "/tmp/ws/proj" in result.output
+
+
+def test_conv_list_shows_the_repo_on_a_plane_with_repos(monkeypatch):
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Cloud work",
+        status="running",
+        repo="acme/api",
+        updated_at="2026-12-19T15:55:18Z",
+    )
+    _list_with(monkeypatch, [item], has_sandboxes=True, has_repos=True)
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "REPO" in result.output
+    assert "acme/api" in result.output
+    assert "WORKSPACE" not in result.output
+
+
+def test_conv_list_rejects_the_repo_filter_where_there_are_no_repos(monkeypatch):
+    _list_with(monkeypatch, [], has_repos=False)
+
+    result = CliRunner().invoke(main, ["conv", "list", "--repo", "acme/api"])
+
+    assert result.exit_code == 2, result.output
+    assert "--workspace" in result.output
+
+
+def test_conv_list_rejects_the_workspace_filter_where_there_is_no_workspace(monkeypatch):
+    _list_with(monkeypatch, [], has_sandboxes=True, has_repos=True)
+
+    result = CliRunner().invoke(main, ["conv", "list", "--workspace", "/tmp/ws"])
+
+    assert result.exit_code == 2, result.output
+    assert "--repo" in result.output
+
+
+def test_conv_find_rejects_the_repo_filter_where_there_are_no_repos(monkeypatch):
+    _list_with(monkeypatch, [], has_repos=False)
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash", "--repo", "acme/api"])
+
+    assert result.exit_code == 2, result.output
+    assert "--workspace" in result.output
+
+
+def test_conv_list_expands_home_in_the_workspace_filter(monkeypatch):
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["workspace"] = filters.workspace
+            return []
+
+        def count(self, filters):
+            return 0
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--workspace", "~/code/acme"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["workspace"] == str(Path.home() / "code" / "acme")
+
+
+def test_short_workspace_keeps_the_directory_and_cuts_the_name():
+    from oh.cli.common import short_workspace
+
+    long_id = "a2fae1e7" + "0" * 24
+    short = short_workspace(f"{Path.home()}/workspace/project/{long_id}", 32)
+
+    assert short == f"~/workspace/project/{long_id[:11]}…"
+    assert len(short) == 32
+    # A path that fits is shown whole, with home abbreviated.
+    assert short_workspace(f"{Path.home()}/code/acme/api", 32) == "~/code/acme/api"
+    assert short_workspace("/tmp/ws", 32) == "/tmp/ws"
+    assert short_workspace(None, 32) == "-"
+    assert short_workspace("", 32) == "-"
+
+
+def test_conv_show_names_the_workspace_on_a_plane_without_repos(monkeypatch):
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Work",
+        status="finished",
+        workspace="/tmp/ws/proj",
+    )
+
+    result = _show_with(monkeypatch, item, has_sandboxes=False)
+
+    assert result.exit_code == 0, result.output
+    assert "- workspace: /tmp/ws/proj" in result.output
+    assert "- repo:" not in result.output
+
+
+def test_conv_show_keeps_the_repo_row_on_a_plane_with_repos(monkeypatch):
+    item = Conversation(
+        id="abc12345" + "0" * 24,
+        title="Work",
+        status="running",
+        repo="acme/api",
+        branch="main",
+    )
+
+    result = _show_with(monkeypatch, item, has_sandboxes=True, has_repos=True)
+
+    assert result.exit_code == 0, result.output
+    assert "- repo: acme/api@main" in result.output
+    assert "- workspace:" not in result.output
+
+
 def test_conv_show_labels_tag_archiving(monkeypatch):
 
     item = Conversation(
@@ -1428,9 +1566,10 @@ def test_conv_show_labels_tag_archiving(monkeypatch):
     assert "archived: yes (tag)" in result.output
 
 
-def _show_with(monkeypatch, item, *, has_sandboxes):
+def _show_with(monkeypatch, item, *, has_sandboxes, has_repos=False):
     class FakeTarget(_FakeTargetBase):
         HAS_SANDBOXES = has_sandboxes
+        HAS_REPOS = has_repos
 
         def __enter__(self):
             return self

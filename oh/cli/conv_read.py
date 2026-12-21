@@ -11,10 +11,12 @@ from rich.text import Text
 from .. import render, targets, ui
 from .common import (
     UsageError,
+    check_plane_filters,
     conversation_filters,
     handles_errors,
     load_resolved,
     short_time,
+    short_workspace,
     truncate,
 )
 from .conv import _archived_label, _archived_partition, _snippet, conv
@@ -23,7 +25,12 @@ from .conv import _archived_label, _archived_partition, _snippet, conv
 @conv.command("list")
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.option("--status", "status_filter", help="Only conversations in this execution status.")
-@click.option("--repo", "repo_filter", help="Only conversations for this repository.")
+@click.option("--repo", "repo_filter", help="Cloud: only conversations for this repository.")
+@click.option(
+    "--workspace",
+    "workspace_filter",
+    help="Local: only conversations whose workspace path contains this text.",
+)
 @click.option("--title-contains", help="Only conversations whose title contains this text.")
 @click.option(
     "--tag",
@@ -73,6 +80,7 @@ def conv_list(
     host_arg: str | None,
     status_filter: str | None,
     repo_filter: str | None,
+    workspace_filter: str | None,
     title_contains: str | None,
     tag_filters: tuple[str, ...],
     has_tags: tuple[str, ...],
@@ -90,6 +98,7 @@ def conv_list(
     filters = conversation_filters(
         status=status_filter,
         repo=repo_filter,
+        workspace=workspace_filter,
         title_contains=title_contains,
         tag_pairs=tag_filters,
         since=since,
@@ -101,8 +110,10 @@ def conv_list(
     )
     resolved = load_resolved(host_arg)
     with targets.target_for(resolved.host) as target:
+        check_plane_filters(target, repo=repo_filter, workspace=workspace_filter)
         items = target.find(filters, limit=limit)
         total = target.count(filters)
+        has_repos = target.HAS_REPOS
         if filters.active_fields() - target.SERVER_FILTERS:
             # The plane counts before the client-side filters run, so the number
             # would overstate what this command can actually reach.
@@ -127,8 +138,9 @@ def conv_list(
         cols.append(ui.Col("STATUS", width=8))
     if wide or width >= 92:
         cols.append(ui.Col("UPDATED", width=16))
+    project = ui.Col("REPO", width=24) if has_repos else ui.Col("WORKSPACE", width=32)
     if wide or width >= 120:
-        cols.append(ui.Col("REPO", width=24))
+        cols.append(project)
     if wide:
         cols.append(ui.Col("TAGS", width=24))
 
@@ -151,6 +163,7 @@ def conv_list(
             "STATUS": ui.cell(status, ui.status_style(status)),
             "UPDATED": (short_time(item.updated_at), ui.META_STYLE),
             "REPO": ui.cell(truncate(item.repo or "-", 24), ui.ID_STYLE),
+            "WORKSPACE": ui.cell(short_workspace(item.workspace, 32), ui.ID_STYLE),
             "TAGS": ui.cell(
                 truncate(
                     ", ".join(f"{key}={value}" for key, value in sorted(item.tags.items())) or "-",
@@ -186,6 +199,7 @@ def conv_show(ctx: click.Context, conversation: str, host_arg: str | None) -> No
         conversation = target.resolve_id(conversation)
         item = target.get(conversation)
         has_sandboxes = target.HAS_SANDBOXES
+        has_repos = target.HAS_REPOS
 
     if as_json:
         click.echo(jsonlib.dumps(item.as_dict(), indent=2))
@@ -205,10 +219,12 @@ def conv_show(ctx: click.Context, conversation: str, host_arg: str | None) -> No
                 ui.status_style(sandbox),
             )
         )
+    if has_repos:
+        rows.append(("repo", f"{item.repo}@{item.branch}" if item.repo else "-", ui.ID_STYLE))
+    else:
+        rows.append(("workspace", item.workspace or "-", ui.ID_STYLE))
     rows += [
-        ("repo", f"{item.repo}@{item.branch}" if item.repo else "-", ui.ID_STYLE),
         ("model", item.model or "-", ""),
-        ("workspace", item.workspace or "-", ""),
         ("created", short_time(item.created_at), ui.META_STYLE),
         ("updated", short_time(item.updated_at), ui.META_STYLE),
         ("archived", _archived_label(item), "yellow" if targets.is_archived(item) else "dim"),
@@ -233,7 +249,12 @@ def conv_show(ctx: click.Context, conversation: str, host_arg: str | None) -> No
 @click.option(
     "--status", "status_filter", help="Only search conversations in this execution status."
 )
-@click.option("--repo", "repo_filter", help="Only search conversations for this repository.")
+@click.option("--repo", "repo_filter", help="Cloud: only search conversations for this repository.")
+@click.option(
+    "--workspace",
+    "workspace_filter",
+    help="Local: only search conversations whose workspace path contains this text.",
+)
 @click.option("--title-contains", help="Only search conversations whose title contains this text.")
 @click.option(
     "--tag",
@@ -302,6 +323,7 @@ def conv_find(
     host_arg: str | None,
     status_filter: str | None,
     repo_filter: str | None,
+    workspace_filter: str | None,
     title_contains: str | None,
     tag_filters: tuple[str, ...],
     has_tags: tuple[str, ...],
@@ -330,6 +352,7 @@ def conv_find(
     filters = conversation_filters(
         status=status_filter,
         repo=repo_filter,
+        workspace=workspace_filter,
         title_contains=title_contains,
         tag_pairs=tag_filters,
         since=since,
@@ -342,6 +365,7 @@ def conv_find(
     resolved = load_resolved(host_arg)
     hits: list[tuple[targets.Conversation, targets.MessageMatches]] = []
     with targets.target_for(resolved.host) as target:
+        check_plane_filters(target, repo=repo_filter, workspace=workspace_filter)
         candidates = target.find(filters, limit=scan or None)
         total = target.count(filters) if scan else None
         if filters.active_fields() - target.SERVER_FILTERS:

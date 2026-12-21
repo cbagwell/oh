@@ -768,8 +768,24 @@ def test_filters_active_fields_tracks_every_filter():
     assert Filters(without_tags=("archived",)).active_fields() == {"without_tags"}
     assert Filters(archived=True).active_fields() == {"archived"}
     assert Filters(archived=False).active_fields() == {"archived"}
+    assert Filters(workspace="/w/proj").active_fields() == {"workspace"}
     assert Filters().active_fields() == set()
     assert not Filters(automations=False).empty
+
+
+def test_workspace_filter_matches_a_path_substring():
+    item = Conversation(id="loc1", workspace="/Users/u/workspace/project/loc1")
+
+    def handler(request):
+        return httpx.Response(200, json={"items": [LOCAL_ITEM]})
+
+    with make_client(handler) as client:
+        target = LocalTarget(_local_host(), client)
+        assert target._matches(item, Filters(workspace="PROJECT/loc1"))
+        assert target._matches(item, Filters(workspace="/users/u/"))
+        assert not target._matches(item, Filters(workspace="/w/other"))
+        # A conversation with no workspace cannot match one.
+        assert not target._matches(Conversation(id="x"), Filters(workspace="project"))
 
 
 def _local_host():

@@ -37,6 +37,9 @@ class Target:
     # local ones run in a workspace on the host, so the plane declares whether
     # there is a sandbox to show at all.
     HAS_SANDBOXES = False
+    #: Conversations here are identified by the repository they work on
+    #: (`--repo`); elsewhere they are identified by their workspace directory.
+    HAS_REPOS = False
 
     def __init__(self, host: Host, client: httpx.Client | None = None) -> None:
         self.host = host
@@ -138,6 +141,8 @@ class Target:
         if filters.status and (item.status or "") != filters.status:
             return False
         if filters.repo and (item.repo or "") != filters.repo:
+            return False
+        if filters.workspace and filters.workspace.lower() not in (item.workspace or "").lower():
             return False
         if filters.title_contains:
             if filters.title_contains.lower() not in (item.title or "").lower():

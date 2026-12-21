@@ -112,6 +112,16 @@ not use it.
 filters (`Target.SERVER_FILTERS`); a client-side filter means `total: null` and
 a hint that more may match. Never print a total the server did not compute.
 
+**One project column.** `conv list` names a conversation's project the way its
+plane does: `REPO` on cloud (`Target.HAS_REPOS`), `WORKSPACE` elsewhere, in the
+same slot. A local workspace is a long path under one shared root, so
+`short_workspace` abbreviates `$HOME` to `~` and cuts the trailing name rather
+than the directory: the name is usually the conversation id (already a column)
+and a conversation can run in *another* conversation's directory, which is what
+the column is for. `--repo` and `--workspace` are the matching filters; the one
+the plane has no concept of is a `UsageError` (`check_plane_filters`), never a
+silently empty list. `conv show` prints the same single row.
+
 **Filters.** Name them after the payload: `--kind` (event kind: `ActionEvent`,
 `MessageEvent`, …), `--source` (`user`/`agent`/`environment`), `--tool`
 (`tool_name`, free-form — the enabled tool set is per conversation, so never

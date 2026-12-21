@@ -35,6 +35,7 @@ class CloudTarget(Target):
     """App server: Bearer auth, `/api/v1/app-conversations`."""
 
     HAS_SANDBOXES = True
+    HAS_REPOS = True
     COUNT_PATH = "/api/v1/app-conversations/count"
     SERVER_FILTERS = frozenset({"title_contains", "tags", "since", "until"})
 

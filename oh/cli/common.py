@@ -189,6 +189,29 @@ def truncate(value: str | None, width: int = 40) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
+def short_workspace(value: str | None, width: int = 32) -> str:
+    """A workspace path for a narrow column: home as `~`, the directory name kept.
+
+    Local workspaces live under a shared root and are usually named after the
+    conversation id, so the directory is what tells rows apart — a conversation
+    can run in another conversation's directory. Keep the directory whole and
+    cut the name from the same end the ID column shows, so the two line up.
+    """
+    text = (value or "").strip().replace("\n", " ")
+    if not text:
+        return "-"
+    home = os.path.expanduser("~")
+    if home and home != "~" and (text == home or text.startswith(home + os.sep)):
+        text = "~" + text[len(home) :]
+    if len(text) <= width:
+        return text
+    directory, sep, name = text.rpartition(os.sep)
+    if sep and len(directory) + 5 <= width:
+        room = width - len(directory) - 1
+        return f"{directory}{sep}{name[: room - 1]}…"
+    return text[: width - 1] + "…"
+
+
 def print_ambiguous(exc: targets.AmbiguousId) -> None:
     """List the candidates, on stderr, so `--json` stdout stays machine-readable."""
     ctx = click.get_current_context(silent=True)
@@ -288,6 +311,7 @@ def conversation_filters(
     *,
     status: str | None = None,
     repo: str | None = None,
+    workspace: str | None = None,
     title_contains: str | None = None,
     tag_pairs: tuple[str, ...] = (),
     since: str | None = None,
@@ -300,6 +324,7 @@ def conversation_filters(
     return targets.Filters(
         status=status,
         repo=repo,
+        workspace=os.path.expanduser(workspace) if workspace else None,
         title_contains=title_contains,
         tags=parse_tags(tag_pairs),
         since=parse_when(since),
@@ -309,3 +334,21 @@ def conversation_filters(
         automations=automations,
         archived=archived,
     )
+
+
+def check_plane_filters(target: targets.Target, *, repo: str | None, workspace: str | None) -> None:
+    """Refuse the identity filter the plane has no concept of.
+
+    Each plane names a conversation's project one way: cloud clones a repository,
+    a local agent server works from a directory. The other flag can only match
+    zero rows, which reads as "no conversations" rather than "wrong flag".
+    """
+    if repo and not target.HAS_REPOS:
+        raise UsageError(
+            "a local agent server has no repositories; its conversations run in a "
+            "workspace directory (filter with --workspace)"
+        )
+    if workspace and target.HAS_REPOS:
+        raise UsageError(
+            "cloud conversations run in a cloned repository, not a workspace (filter with --repo)"
+        )
