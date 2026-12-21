@@ -182,16 +182,23 @@ cannot silently un-patch it. Every bug fix gets a test that fails without it.
 ## Releasing
 
 PyPI filenames are immutable: a version uploads once, ever, and deleting a
-release does not free the name. So the release path is a tag, not a branch:
+release does not free the name. `0.1.0` is published, so history is append-only
+from here — ordinary commits, never an amend, and never a force-push, which
+would orphan the commit the tag names.
 
-1. Bump `version` in `pyproject.toml` and commit it (pre-1.0 this repo amends
-   its single commit; afterwards a normal commit is fine).
-2. Rehearse: Actions → Publish → Run workflow (`index: testpypi`, from `main`).
-   This publishes to TestPyPI, which burns that version *there* only — PyPI's
-   name for it stays free.
-3. `git tag -a v0.1.0 -m "0.1.0" && git push origin v0.1.0`. The workflow
-   refuses a tag that disagrees with `pyproject.toml`, builds, runs the tests
-   and `twine check`, then publishes to PyPI.
+1. Bump `version` in `pyproject.toml`, then run `uv lock`, and commit both.
+   `uv.lock` records the project's own version and CI runs `uv sync --locked`,
+   so a bump without a re-lock fails the build with "the lockfile needs to be
+   updated". This is the only version number written by hand: `oh --version`
+   reads installed metadata.
+2. Rehearse on TestPyPI — optional. Actions → Publish → Run workflow
+   (`index: testpypi`, from `main`). Worth it when packaging changed
+   (dependencies, entry points, README/metadata, build config); a code-only
+   patch is already covered by CI and the workflow's own `twine check`. It
+   burns that version on TestPyPI only — PyPI's name for it stays free.
+3. `git tag -a v0.1.1 -m "0.1.1" && git push origin v0.1.1`. A plain `git push`
+   does not push tags. The workflow refuses a tag that disagrees with
+   `pyproject.toml`, builds, runs the tests and `twine check`, then publishes.
 
 **Never move a tag that has published**, and never re-upload a version with
 different content. A mistake after publishing is a new patch version, not an
@@ -199,10 +206,40 @@ edited tag. `uv publish --check-url` is in the workflow so a retry after a
 half-finished upload (wheel landed, sdist failed) finishes the job instead of
 stranding the version; that is its only purpose.
 
+**Release notes.** One release per published version, created from the existing
+tag: the tag is the artifact, the release is what a human reads. Do *not* use
+`--generate-notes` here — GitHub builds those from merged pull requests, and
+commits pushed straight to `main` produce nothing but the compare link (the two
+commits after `0.1.0` generated zero bullets). Take the subjects instead:
+`gh release create v0.1.1 --notes "$(git log --pretty='- %s' v0.1.0..v0.1.1)"`.
+
 Auth is Trusted Publishing (OIDC), so there is no token in the repo: the jobs
 declare `environment: pypi` / `environment: testpypi`, and the pending publisher
 on each index must name the same workflow file (`publish.yml`), repository and
 environment. Renaming the file or the environment breaks the publish. The first
 successful upload turns the pending publisher into the project's trusted
 publisher; later releases need no new setup.
+
+## Dependencies
+
+`uv.lock` is generated; never edit it by hand. Two different operations, and
+doing them in one commit is what makes a bad release hard to read:
+
+- **Change a constraint**: edit `dependencies` in `pyproject.toml`, then
+  `uv lock`.
+- **Refresh within the existing constraints**: `uv lock -P click` for one
+  package, `uv lock -U` for everything. Prefer `-P`: a whole-tree upgrade that
+  breaks tells you nothing about which package did it.
+
+When: at the start of a release cycle, not in the release commit, so a
+regression can be blamed on the upgrade or on the code, but not both. Also
+immediately for a security advisory. Nothing updates on a schedule, so an
+untouched lock drifts silently — four direct dependencies make this a
+five-minute job.
+
+Verify by reading the diff, not the exit code: `git diff uv.lock` names every
+package that moved, and a major bump deserves its changelog. Then
+`uv sync --locked` and the tests. The lock resolves for every supported Python
+(3.10+), so a dependency that dropped 3.10 fails in the resolver rather than at
+runtime on a user's machine.
 
