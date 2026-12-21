@@ -2,7 +2,7 @@
 # Distribution name: `oh` is taken on PyPI, so the package is `openhands-oh`
 # while the import package and the command both stay `oh`.
 name = "openhands-oh"
-version = "0.1.0"
+version = "0.2.0"
 description = "A gh-style CLI for OpenHands Cloud and Agent Canvas"
 readme = "README.md"
 license = "MIT"
