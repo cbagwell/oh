@@ -45,6 +45,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["oh"]
 
+[tool.uv]
+# Supply-chain soak: never resolve to an artifact uploaded in the last week.
+exclude-newer = "7 days"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

@@ -222,20 +222,41 @@ publisher; later releases need no new setup.
 
 ## Dependencies
 
-`uv.lock` is generated; never edit it by hand. Two different operations, and
-doing them in one commit is what makes a bad release hard to read:
+`uv.lock` is generated; never edit it by hand. Three commands, and knowing
+which one you want is the whole trick:
 
-- **Change a constraint**: edit `dependencies` in `pyproject.toml`, then
-  `uv lock`.
-- **Refresh within the existing constraints**: `uv lock -P click` for one
-  package, `uv lock -U` for everything. Prefer `-P`: a whole-tree upgrade that
-  breaks tells you nothing about which package did it.
+- `uv lock -U` — newest release of everything the constraints allow and that
+  has cleared the cooldown below. This is the routine upgrade. The bounds here
+  are open (`click>=8.1`, `rich>=13`), so it can also cross a major — rich
+  already sits on 15 — and that is a diff to read, not skim.
+- `uv lock -P click` — the same for one package. Use it to bisect a bad
+  upgrade, or to move a package whose changelog you want to read alone.
+- Edit `dependencies` in `pyproject.toml`, then `uv lock` — only to add a
+  package or raise a floor (a floor, or an `!=`, is how a known-bad version is
+  kept out). That is a decision, not a refresh, and it deserves its own commit.
+
+**Seven-day cooldown.** `[tool.uv] exclude-newer = "7 days"` in
+`pyproject.toml` refuses any artifact uploaded in the last week, so a
+compromised release is a week old before it can reach the lock. It applies to
+every resolution — `uv lock`, `uv lock -U`, `uv add`, CI — and the window rolls
+forward, so a lock that was valid yesterday is still valid today. `uv.lock`
+records the span (`exclude-newer-span = "P7D"`), not a timestamp, so a relative
+cooldown never makes the lock stale overnight.
+
+The one thing it blocks is a fix you need the day it ships:
+`uv lock -U --exclude-newer false` overrides it for that run (a date or a
+duration works too). Override deliberately, and say why in the commit message.
+
+Change the cooldown in the setting, never per command, and re-lock in the same
+commit: the existing lock is re-resolved against the new window, and that can
+move versions *down*. Adding the seven days pulled markdown-it-py, pyyaml and
+ruff back one patch.
 
 When: at the start of a release cycle, not in the release commit, so a
 regression can be blamed on the upgrade or on the code, but not both. Also
-immediately for a security advisory. Nothing updates on a schedule, so an
-untouched lock drifts silently — four direct dependencies make this a
-five-minute job.
+immediately for a security advisory — overriding the cooldown for that run.
+Nothing updates on a schedule, so an untouched lock drifts silently; four
+direct dependencies make this a five-minute job.
 
 Verify by reading the diff, not the exit code: `git diff uv.lock` names every
 package that moved, and a major bump deserves its changelog. Then
