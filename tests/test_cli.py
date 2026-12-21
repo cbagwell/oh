@@ -1536,6 +1536,126 @@ def test_conv_show_keeps_the_repo_row_on_a_plane_with_repos(monkeypatch):
     assert "- workspace:" not in result.output
 
 
+def _plane_target(item, kind):
+    """A fake target on a named plane, so `--json` can be checked for `kind`."""
+
+    class FakeTarget(_FakeTargetBase):
+        def __init__(self):
+            super().__init__()
+            self.host = SimpleNamespace(name=kind, kind=kind)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_id(self, value):
+            return item.id
+
+        def get(self, conversation_id):
+            return item
+
+        def find(self, filters, limit=30):
+            return [item]
+
+        def count(self, filters):
+            return 1
+
+    return FakeTarget()
+
+
+def test_conv_list_json_tags_each_row_with_its_plane(monkeypatch):
+    item = Conversation(id="c1" * 16, title="local work", workspace="/tmp/ws")
+    _fake_target(monkeypatch, _plane_target(item, "local"))
+
+    result = CliRunner().invoke(main, ["conv", "list", "--json"])
+
+    assert result.exit_code == 0, result.output
+    row = json.loads(result.stdout)["conversations"][0]
+    assert row["kind"] == "local"
+    # One schema on both planes: a field this plane cannot fill stays, as null.
+    assert row["repo"] is None
+    assert row["workspace"] == "/tmp/ws"
+
+
+def test_conv_show_json_tags_the_record_with_its_plane(monkeypatch):
+    item = Conversation(id="abc12345" + "0" * 24, title="Work", workspace="/tmp/ws")
+    _fake_target(monkeypatch, _plane_target(item, "local"))
+
+    result = CliRunner().invoke(main, ["conv", "show", item.id[:8], "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["kind"] == "local"
+    assert payload["id"] == item.id
+    assert payload["repo"] is None
+
+
+def test_conv_find_json_tags_matches_with_their_plane(monkeypatch):
+    from oh.targets import MessageMatches
+
+    item = Conversation(id="c1" * 16, title="hit", workspace="/tmp/ws")
+
+    class FakeTarget(_FakeTargetBase):
+        def __init__(self):
+            super().__init__()
+            self.host = SimpleNamespace(name="local", kind="local")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            return [item]
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(1, [{"kind": "MessageEvent"}])
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "hit", "--json"])
+
+    assert result.exit_code == 0, result.output
+    match = json.loads(result.stdout)["matches"][0]
+    assert match["conversation"]["kind"] == "local"
+
+
+def test_conv_new_json_tags_the_conversation_with_its_plane(monkeypatch):
+    from oh.cli import conv_actions
+    from oh.targets import StartResult
+
+    item = Conversation(id="abc123", title="Hi", workspace="/tmp/ws")
+
+    class FakeTarget(_FakeTargetBase):
+        def __init__(self):
+            super().__init__()
+            self.host = SimpleNamespace(name="local", kind="local")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def create(self, message, **kwargs):
+            return StartResult(task={"id": "task1", "status": "READY"}, conversation=item)
+
+    _fake_target(monkeypatch, FakeTarget())
+    monkeypatch.setattr(
+        conv_actions,
+        "load_resolved",
+        lambda arg: SimpleNamespace(host=SimpleNamespace(kind="local")),
+    )
+
+    result = CliRunner().invoke(main, ["conv", "new", "-t", "hi", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["conversation"]["kind"] == "local"
+
+
 def test_conv_show_labels_tag_archiving(monkeypatch):
 
     item = Conversation(

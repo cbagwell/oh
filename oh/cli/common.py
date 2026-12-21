@@ -212,6 +212,17 @@ def short_workspace(value: str | None, width: int = 32) -> str:
     return text[: width - 1] + "…"
 
 
+def conversation_json(item: targets.Conversation, kind: str) -> dict:
+    """A conversation as `--json` prints it, tagged with the plane it came from.
+
+    Both planes share one schema, so a field a plane has no concept of is null:
+    local conversations never have `repo`, `branch`, `trigger` or a sandbox, and
+    cloud conversations never have a `workspace`. `kind` is what separates such
+    a null from a value the plane can have but this conversation has not set.
+    """
+    return {"kind": kind, **item.as_dict()}
+
+
 def print_ambiguous(exc: targets.AmbiguousId) -> None:
     """List the candidates, on stderr, so `--json` stdout stays machine-readable."""
     ctx = click.get_current_context(silent=True)

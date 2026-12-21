@@ -13,6 +13,7 @@ from .common import (
     UsageError,
     check_plane_filters,
     conversation_filters,
+    conversation_json,
     handles_errors,
     load_resolved,
     short_time,
@@ -114,6 +115,7 @@ def conv_list(
         items = target.find(filters, limit=limit)
         total = target.count(filters)
         has_repos = target.HAS_REPOS
+        kind = target.host.kind
         if filters.active_fields() - target.SERVER_FILTERS:
             # The plane counts before the client-side filters run, so the number
             # would overstate what this command can actually reach.
@@ -122,7 +124,7 @@ def conv_list(
     truncated = total is not None and total > limit
     if as_json:
         payload = {
-            "conversations": [item.as_dict() for item in items],
+            "conversations": [conversation_json(item, kind) for item in items],
             "limit": limit,
             "total": total,
             "truncated": truncated,
@@ -200,9 +202,10 @@ def conv_show(ctx: click.Context, conversation: str, host_arg: str | None) -> No
         item = target.get(conversation)
         has_sandboxes = target.HAS_SANDBOXES
         has_repos = target.HAS_REPOS
+        kind = target.host.kind
 
     if as_json:
-        click.echo(jsonlib.dumps(item.as_dict(), indent=2))
+        click.echo(jsonlib.dumps(conversation_json(item, kind), indent=2))
         return
     title = ui.escape(item.title or "(untitled)")
     ui.console.print(f"[{ui.ID_STYLE}]{item.id}[/]  [bold]{title}[/]")
@@ -366,6 +369,7 @@ def conv_find(
     hits: list[tuple[targets.Conversation, targets.MessageMatches]] = []
     with targets.target_for(resolved.host) as target:
         check_plane_filters(target, repo=repo_filter, workspace=workspace_filter)
+        kind = target.host.kind
         candidates = target.find(filters, limit=scan or None)
         total = target.count(filters) if scan else None
         if filters.active_fields() - target.SERVER_FILTERS:
@@ -395,7 +399,7 @@ def conv_find(
                     "truncated": partial,
                     "matches": [
                         {
-                            "conversation": item.as_dict(),
+                            "conversation": conversation_json(item, kind),
                             "count": found.count,
                             "truncated": found.truncated,
                             "events": found.events,

@@ -11,6 +11,7 @@ import click
 from .. import targets, ui
 from .common import (
     UsageError,
+    conversation_json,
     handles_errors,
     load_resolved,
     truncate,
@@ -67,13 +68,16 @@ def conv_new(
                     f"creating the conversation… ({status.get('status')})"
                 ),
             )
+        kind = target.host.kind
 
     payload = {
         "task_id": result.task_id,
         "conversation_id": result.conversation_id,
         "status": result.status,
         "ready": result.ready,
-        "conversation": result.conversation.as_dict() if result.conversation else None,
+        "conversation": (
+            conversation_json(result.conversation, kind) if result.conversation else None
+        ),
     }
     if as_json:
         click.echo(jsonlib.dumps(payload, indent=2))

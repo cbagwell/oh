@@ -122,6 +122,15 @@ the column is for. `--repo` and `--workspace` are the matching filters; the one
 the plane has no concept of is a `UsageError` (`check_plane_filters`), never a
 silently empty list. `conv show` prints the same single row.
 
+**One JSON schema, with `kind`.** Human output shows only what the plane has;
+`--json` keeps one shape on both. Every conversation record (`conv list` rows,
+`conv show`, `conv find` matches, `conv new`) goes through
+`common.conversation_json`, which adds `kind` (`cloud`/`local`). A field a plane
+cannot fill is `null` — local never has `repo`, `branch`, `trigger`,
+`sandbox_status` or `sandbox_id`; cloud never has `workspace` — and `kind` is
+what tells that null from a value the plane could have but has not set. Never
+print `kind` in human output.
+
 **Filters.** Name them after the payload: `--kind` (event kind: `ActionEvent`,
 `MessageEvent`, …), `--source` (`user`/`agent`/`environment`), `--tool`
 (`tool_name`, free-form — the enabled tool set is per conversation, so never
