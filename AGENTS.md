@@ -26,7 +26,9 @@ uv run ruff format .     # format (line length 100)
 uv build                 # wheel + sdist into dist/
 ```
 
-Before calling a change done, run what CI runs:
+## Before you push
+
+Run what CI runs:
 
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run pytest -q
@@ -37,6 +39,18 @@ The second line is not optional. `tests/conftest.py` points `HOME` at
 `tmp_path`, but the empty-`HOME` run is what proves nothing reads the
 developer's real config — a test that passed locally and failed on CI has
 happened here.
+
+Add to that when the change reaches beyond the Python code:
+
+- **`pyproject.toml` or `uv.lock` changed** → `uv lock --check`. CI runs
+  `uv sync --locked`, which fails on a stale lock. A version bump always needs
+  `uv lock` (see Releasing).
+- **`README.md`, metadata or build config changed** → `uv build && uvx twine
+  check --strict dist/*`. The publish workflow runs this before uploading, so
+  catching it here beats discovering it on a tag that cannot be re-uploaded.
+- **Anything a user installs changed** (entry points, `py.typed`, LICENSE) →
+  CI's `build` job lists the wheel and runs `oh --version` from a clean venv;
+  `uv build` and installing `dist/*.whl` into a throwaway venv reproduces it.
 
 CI tests one interpreter (3.12), not a matrix, while `requires-python` says
 3.10. Keep that honest: `[tool.ruff] target-version = "py310"` rejects syntax
