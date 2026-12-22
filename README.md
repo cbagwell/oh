@@ -85,7 +85,8 @@ oh sandbox stop <id>             # the same pod pause as `oh conv stop`, address
 oh secret list | set NAME --value-stdin | unset NAME
 oh key list | create NAME | delete ID   # cloud *access* keys, not LLM keys
 oh llm export                    # LLM_API_KEY + LLM_BASE_URL for a local agent
-oh api /api/v1/users/me          # escape hatch, any path
+oh api /health                   # escape hatch: any path on the resolved host
+oh api /api/conversations/count  # local agent server: paths start with /api
 ```
 
 ## Scripting

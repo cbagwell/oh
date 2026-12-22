@@ -416,7 +416,7 @@ class _ApiResponse:
         return self.payload
 
 
-def _api_harness(monkeypatch, *, payload=None, text=None):
+def _api_harness(monkeypatch, *, payload=None, text=None, kind="cloud", error=None):
     """Point `oh api` at a fake target that records requests."""
     from oh import targets as targets_mod
     from oh.cli import dev
@@ -440,13 +440,17 @@ def _api_harness(monkeypatch, *, payload=None, text=None):
 
         def _request(self, method, path, json_body=None):
             seen.append(("app", method, path, json_body))
+            if error is not None:
+                raise error
             return _ApiResponse(payload, text or "")
 
         def sandbox(self, conversation_id):
             return FakeSandbox()
 
     monkeypatch.setattr(
-        dev, "load_resolved", lambda host_arg: SimpleNamespace(host=object(), source="test")
+        dev,
+        "load_resolved",
+        lambda host_arg: SimpleNamespace(host=SimpleNamespace(kind=kind), source="test"),
     )
     monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeTarget())
     return seen
@@ -500,6 +504,44 @@ def test_api_rejects_a_path_without_a_leading_slash(monkeypatch):
 
     assert result.exit_code == 2
     assert "must start with" in result.output
+
+
+def test_api_explains_a_cloud_path_on_a_local_host(monkeypatch):
+    from oh.errors import NotFound
+
+    _api_harness(
+        monkeypatch, kind="local", error=NotFound("not found: /api/v1/users/me", status_code=404)
+    )
+
+    result = CliRunner().invoke(main, ["api", "/api/v1/users/me"])
+
+    assert result.exit_code == 1
+    assert "not found: /api/v1/users/me" in result.output
+    assert "hint: this host is a local agent server" in result.output
+    assert "/api/v1 belongs to OpenHands Cloud" in result.output
+
+
+def test_api_explains_a_local_path_on_a_cloud_host(monkeypatch):
+    from oh.errors import NotFound
+
+    _api_harness(monkeypatch, kind="cloud", error=NotFound("not found: /api/settings"))
+
+    result = CliRunner().invoke(main, ["api", "/api/settings"])
+
+    assert result.exit_code == 1
+    assert "hint: this host is OpenHands Cloud" in result.output
+
+
+def test_api_leaves_a_matching_prefix_404_alone(monkeypatch):
+    from oh.errors import NotFound
+
+    _api_harness(monkeypatch, kind="local", error=NotFound("not found: /api/nope"))
+
+    result = CliRunner().invoke(main, ["api", "/api/nope"])
+
+    assert result.exit_code == 1
+    assert "not found: /api/nope" in result.output
+    assert "hint:" not in result.output
 
 
 def test_parse_when_relative_and_iso():

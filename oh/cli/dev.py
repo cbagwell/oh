@@ -9,12 +9,35 @@ from click.shell_completion import get_completion_class
 
 from .. import config as cfglib
 from .. import targets
+from ..errors import NotFound
 from .common import (
     UsageError,
     handles_errors,
     load_resolved,
     main,
 )
+
+# A 404 from `oh api` is nearly always the other plane's path prefix, because the
+# two APIs are unrelated trees: the agent server serves /api, cloud serves /api/v1.
+_PLANE_HINTS = {
+    "local": (
+        "this host is a local agent server, whose API lives under /api "
+        "(try /health or /api/settings); /api/v1 belongs to OpenHands Cloud"
+    ),
+    "cloud": (
+        "this host is OpenHands Cloud, whose API lives under /api/v1 "
+        "(try /api/v1/users/me); bare /api paths belong to the local agent server"
+    ),
+}
+
+
+def plane_hint(path: str, kind: str | None) -> str:
+    """The other-plane explanation for a 404, or '' when the prefix fits the host."""
+    if kind == "local" and path.startswith("/api/v1"):
+        return _PLANE_HINTS["local"]
+    if kind and kind != "local" and path.startswith("/api/") and not path.startswith("/api/v1"):
+        return _PLANE_HINTS["cloud"]
+    return ""
 
 
 @main.command("api")
@@ -52,15 +75,21 @@ def api_cmd(
             raise UsageError(f"--data is not valid JSON: {exc}") from exc
 
     resolved = load_resolved(host_arg)
-    with targets.target_for(resolved.host) as target:
-        if plane == "sandbox":
-            if not conversation:
-                raise UsageError("--plane sandbox needs --conv <conversation id>")
-            conversation_id = target.resolve_id(conversation)
-            with target.sandbox(conversation_id) as sandbox:
-                response = sandbox._request(method.upper(), path, json_body=body)
-        else:
-            response = target._request(method.upper(), path, json_body=body)
+    try:
+        with targets.target_for(resolved.host) as target:
+            if plane == "sandbox":
+                if not conversation:
+                    raise UsageError("--plane sandbox needs --conv <conversation id>")
+                conversation_id = target.resolve_id(conversation)
+                with target.sandbox(conversation_id) as sandbox:
+                    response = sandbox._request(method.upper(), path, json_body=body)
+            else:
+                response = target._request(method.upper(), path, json_body=body)
+    except NotFound as exc:
+        hint = plane_hint(path, getattr(resolved.host, "kind", None))
+        if not hint:
+            raise
+        raise NotFound(f"{exc}\n       hint: {hint}", status_code=exc.status_code) from None
 
     try:
         click.echo(jsonlib.dumps(response.json(), indent=2))
