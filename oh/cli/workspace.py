@@ -36,6 +36,23 @@ def _conversation_cwd(target: targets.Target, conversation_id: str) -> str | Non
         return None
 
 
+def _sandbox_for(target: targets.Target, conversation_id: str, start: bool) -> targets.Sandbox:
+    """The conversation's sandbox, resuming a stopped cloud one when asked.
+
+    A stopped cloud sandbox reports no session key, so `target.sandbox()` refuses
+    it with NotReady. Resuming blocks until the sandbox answers (a cold start can
+    take a minute), which is why it is opt-in rather than automatic. The local
+    plane has no sandbox lifecycle to drive, so the flag changes nothing there.
+    """
+    try:
+        return target.sandbox(conversation_id)
+    except targets.NotReady:
+        if not start:
+            raise
+    target.start(conversation_id)
+    return target.sandbox(conversation_id)
+
+
 @conv.command(
     "exec",
     context_settings={"ignore_unknown_options": True, "allow_interspersed_args": True},
@@ -46,6 +63,11 @@ def _conversation_cwd(target: targets.Target, conversation_id: str) -> str | Non
     "--cwd",
     help="Working directory inside the sandbox (default: the conversation's workspace).",
 )
+@click.option(
+    "--start",
+    is_flag=True,
+    help="Start a stopped sandbox first (cloud; blocking). A no-op where there is none.",
+)
 @click.option("--timeout", type=int, help="Seconds before the command is killed.")
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.pass_context
@@ -55,6 +77,7 @@ def exec_cmd(
     conversation: str,
     command: tuple[str, ...],
     cwd: str | None,
+    start: bool,
     timeout: int | None,
     host_arg: str | None,
 ) -> None:
@@ -68,7 +91,7 @@ def exec_cmd(
         conversation_id = target.resolve_id(conversation)
         if cwd is None:
             cwd = _conversation_cwd(target, conversation_id)
-        with target.sandbox(conversation_id) as sandbox:
+        with _sandbox_for(target, conversation_id, start) as sandbox:
             result = sandbox.exec(shlex.join(args), cwd=cwd, timeout=timeout)
 
     if as_json:

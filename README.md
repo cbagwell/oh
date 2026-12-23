@@ -55,6 +55,7 @@ redirects are unaffected.
 oh conv list --status running
 oh conv list --title-contains pagination --tag team=platform --since 7d
 oh conv list --workspace ~/workspace/project   # local: conversations in that directory
+oh conv list --status finished --ids   # ids only, one per line: feed a loop
 oh conv find "squash all commits"   # which conversation was that?
 oh conv show 68c7d7ad            # short ids expand like git SHAs (and a trailing … is fine)
 oh conv logs 68c7d7ad --json     # raw events for scripts
@@ -74,6 +75,7 @@ oh conv download 68c7d7ad -o ./trajectories
 
 # inside the sandbox
 oh conv exec 68c7d7ad -- git status --short   # runs in the conversation's workspace
+oh conv exec 68c7d7ad --start -- git status   # cloud: resume a stopped sandbox first
 oh conv exec 68c7d7ad --cwd /tmp -- ls -la    # elsewhere; exit code is the remote one
 oh conv file put 68c7d7ad ./local.txt /workspace/project/local.txt
 oh conv file get 68c7d7ad /workspace/project/README.md
@@ -102,6 +104,21 @@ oh conv find "PROJ-1234" --json | jq -r '.matches[].conversation.id'
 # with `total`/`truncated` alongside so a script can see it was cut short)
 oh conv list --json --limit 1000 | jq -r '.conversations[] | [.id, .status, .title] | @tsv'
 ```
+
+`--ids` is the same list without `jq`: one id per line, nothing else on stdout.
+When the window is cut short it says so on stderr, so a loop never silently
+misses rows:
+
+```bash
+# run one command in every finished conversation's workspace
+for id in $(oh conv list --status finished --ids --limit 1000); do
+  printf '%s  %s\n' "$(oh conv exec "$id" --start -- du -sk . | cut -f1)" "${id:0:8}"
+done
+```
+
+`--start` resumes a stopped cloud sandbox before running (a no-op locally, where
+there is no sandbox to start), so the loop works on either plane without the
+caller knowing which. It is opt-in because a cold start can take a minute.
 
 A local agent server creates each conversation's workspace at
 `~/workspace/project/<id>`, and deleting the conversation leaves the directory

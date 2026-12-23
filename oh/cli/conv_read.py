@@ -74,6 +74,12 @@ from .conv import _archived_label, _archived_partition, _snippet, conv
 @click.option("--until", help="Only conversations updated before this time.")
 @click.option("--limit", default=30, show_default=True, type=click.IntRange(min=1))
 @click.option("--wide", is_flag=True, help="Show every column regardless of terminal width.")
+@click.option(
+    "--ids",
+    "ids_only",
+    is_flag=True,
+    help="Print ids only, one per line, for shell loops (no jq needed).",
+)
 @click.pass_context
 @handles_errors
 def conv_list(
@@ -93,6 +99,7 @@ def conv_list(
     until: str | None,
     limit: int,
     wide: bool,
+    ids_only: bool,
 ) -> None:
     """List conversations."""
     as_json = ctx.obj["json"]
@@ -122,6 +129,19 @@ def conv_list(
             total = None
 
     truncated = total is not None and total > limit
+    if ids_only:
+        if as_json:
+            raise UsageError("--ids and --json are different outputs; pick one")
+        for item in items:
+            click.echo(item.id)
+        # A loop over a silently truncated list skips rows, so say so on stderr:
+        # stdout stays exactly one id per line. Without a total (client-side
+        # filters hide it) a full window is all we can tell.
+        if truncated:
+            ui.warn(f"showing {len(items)} of {total} ids; raise --limit for the rest")
+        elif total is None and len(items) >= limit:
+            ui.warn(f"at most --limit={limit} ids; raise it to cover the rest")
+        return
     if as_json:
         payload = {
             "conversations": [conversation_json(item, kind) for item in items],

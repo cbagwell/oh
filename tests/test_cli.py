@@ -155,7 +155,7 @@ def test_credential_flags_are_mutually_exclusive(tmp_path, monkeypatch):
     assert "only one of" in result.output
 
 
-def _exec_harness(monkeypatch, *, workspace=None, get_raises=False):
+def _exec_harness(monkeypatch, *, workspace=None, get_raises=False, stopped=False):
     """Point `conv exec` at a target whose sandbox records how it was called."""
 
     from oh import targets as targets_mod
@@ -184,7 +184,13 @@ def _exec_harness(monkeypatch, *, workspace=None, get_raises=False):
             return SimpleNamespace(workspace=workspace)
 
         def sandbox(self, conversation_id):
+            if stopped and not seen.get("started"):
+                raise targets_mod.NotReady("the sandbox is stopped", status_code=409)
             return FakeSandbox()
+
+        def start(self, conversation_id):
+            seen["started"] = True
+            return targets_mod.LifecycleOutcome(True)
 
     monkeypatch.setattr(
         workspace_mod,
@@ -279,6 +285,35 @@ def test_conv_exec_propagates_the_remote_exit_code(monkeypatch):
 
     assert result.exit_code == 7
     assert "boom" in result.output
+
+
+def test_conv_exec_start_resumes_a_stopped_sandbox(monkeypatch):
+    seen = _exec_harness(monkeypatch, workspace="/w", stopped=True)
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--start", "--", "ls"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["started"] is True
+    assert seen["command"] == "ls"
+
+
+def test_conv_exec_keeps_the_stopped_sandbox_refusal_without_start(monkeypatch):
+    seen = _exec_harness(monkeypatch, workspace="/w", stopped=True)
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--", "ls"])
+
+    assert result.exit_code == 1
+    assert "stopped" in result.output
+    assert "started" not in seen
+
+
+def test_conv_exec_start_does_nothing_when_the_sandbox_is_up(monkeypatch):
+    seen = _exec_harness(monkeypatch, workspace="/w")
+
+    result = CliRunner().invoke(main, ["conv", "exec", "c1", "--start", "--", "ls"])
+
+    assert result.exit_code == 0, result.output
+    assert "started" not in seen
 
 
 def _write_host(tmp_path, monkeypatch, **host_kwargs):
@@ -944,6 +979,128 @@ def test_conv_list_silent_when_the_window_covers_everything(monkeypatch):
     assert result.exit_code == 0, result.output
     assert "raise --limit" not in result.output
     assert "raise --limit" not in result.stderr
+
+
+def test_conv_list_ids_prints_one_id_per_line(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return [Conversation(id="a" * 32), Conversation(id="b" * 32)]
+
+        def count(self, filters):
+            return 2
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--ids"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split() == ["a" * 32, "b" * 32]
+    assert result.stderr == ""
+
+
+def test_conv_list_ids_warns_on_stderr_when_the_window_is_full(monkeypatch):
+    """A loop over a silently truncated list skips rows, so the warning must show."""
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return [Conversation(id="c1" * 16)]
+
+        def count(self, filters):
+            return 99
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--ids", "--limit", "1"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split() == ["c1" * 16]
+    assert "showing 1 of 99 ids" in result.stderr
+    assert "--limit" in result.stderr
+
+
+def test_conv_list_ids_quiet_when_the_total_is_exactly_the_window(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return [Conversation(id="c1" * 16)]
+
+        def count(self, filters):
+            return 1
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--ids", "--limit", "1"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split() == ["c1" * 16]
+    assert result.stderr == ""
+
+
+def test_conv_list_ids_flags_a_full_window_when_the_total_is_hidden(monkeypatch):
+    """Client-side filters hide the total, so a full window is the best warning."""
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return [Conversation(id="c1" * 16)]
+
+        def count(self, filters):
+            return None
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--ids", "--limit", "1"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split() == ["c1" * 16]
+    assert "at most --limit=1" in result.stderr
+
+
+def test_conv_list_ids_refuses_to_share_the_output_with_json(monkeypatch):
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=30):
+            return []
+
+        def count(self, filters):
+            return 0
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--ids", "--json"])
+
+    assert result.exit_code == 2
+    assert "pick one" in result.output
 
 
 def test_conv_list_passes_metadata_filters(monkeypatch):
