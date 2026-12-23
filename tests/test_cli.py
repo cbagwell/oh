@@ -377,6 +377,76 @@ def test_llm_export_quotes_values(tmp_path, monkeypatch):
     assert "export LLM_BASE_URL=https://llm.test/v1" in result.output
 
 
+def _llm_export_harness(tmp_path, monkeypatch, *, key="sk-a b$c", base_url="https://llm.test/v1"):
+    from oh import targets as targets_mod
+
+    _write_host(
+        tmp_path, monkeypatch, name="cloud", kind="cloud", host="https://cloud.test", api_key="k"
+    )
+
+    class FakeCloud(targets_mod.CloudTarget):
+        def llm_key(self):
+            return key
+
+        def llm_base_url(self):
+            return base_url
+
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeCloud(host))
+
+
+def test_llm_export_shell_fish(tmp_path, monkeypatch):
+    _llm_export_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["llm", "export", "--shell", "fish"])
+
+    assert result.exit_code == 0, result.output
+    assert "set -gx LLM_API_KEY 'sk-a b$c'" in result.output
+    assert "set -gx LLM_BASE_URL 'https://llm.test/v1'" in result.output
+
+
+def test_llm_export_shell_powershell(tmp_path, monkeypatch):
+    _llm_export_harness(tmp_path, monkeypatch, key="sk-it's")
+
+    result = CliRunner().invoke(main, ["llm", "export", "--shell", "powershell"])
+
+    assert result.exit_code == 0, result.output
+    assert "$env:LLM_API_KEY = 'sk-it''s'" in result.output
+
+
+def test_llm_export_shell_cmd(tmp_path, monkeypatch):
+    _llm_export_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["llm", "export", "--shell", "cmd"])
+
+    assert result.exit_code == 0, result.output
+    assert 'set "LLM_API_KEY=sk-a b$c"' in result.output
+
+
+def test_llm_export_refuses_shell_with_json(tmp_path, monkeypatch):
+    _llm_export_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["llm", "export", "--shell", "fish", "--format", "json"])
+
+    assert result.exit_code == 2
+    assert "pick one" in result.output
+
+
+@pytest.mark.parametrize(
+    ("shell", "value", "expected"),
+    [
+        ("posix", "a b$c`d", "export K='a b$c`d'"),
+        ("fish", "a\\b", "set -gx K 'a\\\\b'"),
+        ("fish", "a'b", "set -gx K 'a\\'b'"),
+        ("powershell", "a'b", "$env:K = 'a''b'"),
+        ("cmd", "a b", 'set "K=a b"'),
+    ],
+)
+def test_shell_assignment_quoting(shell, value, expected):
+    from oh.cli.resources import shell_assignment
+
+    assert shell_assignment(shell, "K", value) == expected
+
+
 def test_auth_token_json_is_an_object(tmp_path, monkeypatch):
     _write_host(
         tmp_path,

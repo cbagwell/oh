@@ -19,6 +19,31 @@ from .common import (
     short_time,
 )
 
+SHELLS = ("posix", "fish", "powershell", "cmd")
+
+
+def _fish_quote(value: str) -> str:
+    """fish single quotes: only `\\` and `\\'` are escapes inside them."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _powershell_quote(value: str) -> str:
+    """PowerShell single quotes: a literal quote is doubled, nothing else."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def shell_assignment(shell: str, name: str, value: str) -> str:
+    """One exported environment variable, in the syntax of `shell`."""
+    if shell == "fish":
+        return f"set -gx {name} {_fish_quote(value)}"
+    if shell == "powershell":
+        return f"$env:{name} = {_powershell_quote(value)}"
+    if shell == "cmd":
+        # cmd has no quoting that survives every value; the quoted form keeps
+        # spaces and & | ^ literal, and a %VAR% reference is the known limit.
+        return f'set "{name}={value}"'
+    return f"export {name}={shlex.quote(value)}"
+
 
 def _read_secret_value(value: str | None, stdin: bool) -> str:
     if value is not None:
@@ -292,12 +317,26 @@ def llm_rotate_cmd(ctx: click.Context, yes: bool, force: bool, host_arg: str | N
 
 @llm_group.command("export")
 @click.option("--format", "fmt", type=click.Choice(["env", "json"]), default="env")
+@click.option(
+    "--shell",
+    type=click.Choice(SHELLS),
+    default=None,
+    help="Assignment syntax for --format env (default: posix).",
+)
 @click.option("--force", is_flag=True, help="Print even when stdout is a terminal.")
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.pass_context
 @handles_errors
-def llm_export(ctx: click.Context, fmt: str, force: bool, host_arg: str | None) -> None:
-    """Print the key and base URL as environment variables."""
+def llm_export(
+    ctx: click.Context, fmt: str, shell: str | None, force: bool, host_arg: str | None
+) -> None:
+    """Print the key and base URL as environment variables.
+
+    `eval "$(oh llm export)"` for bash and zsh; `--shell fish` (or powershell,
+    cmd) prints that shell's syntax instead.
+    """
+    if shell and fmt == "json":
+        raise UsageError("--shell is for --format env; pick one")
     resolved = load_resolved(host_arg)
     with cloud_target(resolved, "the LLM key") as target:
         key = target.llm_key()
@@ -309,8 +348,9 @@ def llm_export(ctx: click.Context, fmt: str, force: bool, host_arg: str | None) 
     if fmt == "json":
         click.echo(jsonlib.dumps({"LLM_API_KEY": key, "LLM_BASE_URL": base_url}, indent=2))
         return
-    click.echo(f"export LLM_API_KEY={shlex.quote(key)}")
+    shell = shell or "posix"
+    click.echo(shell_assignment(shell, "LLM_API_KEY", key))
     if base_url:
-        click.echo(f"export LLM_BASE_URL={shlex.quote(base_url)}")
+        click.echo(shell_assignment(shell, "LLM_BASE_URL", base_url))
     else:
         ui.warn("set LLM_BASE_URL to your deployment's LLM proxy")
