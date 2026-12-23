@@ -69,7 +69,7 @@ oh conv pause 68c7d7ad           # after the current step, on either plane (the 
 oh conv pause 68c7d7ad --interrupt   # cancel the running step now
 oh conv resume 68c7d7ad          # continue a paused agent
 oh conv stop 68c7d7ad            # cloud: stop the sandbox (the UI's Stop); `oh conv start` brings it back
-oh conv delete 68c7d7ad --yes    # conversation ids only; sandbox ids go to `oh sandbox`
+oh conv delete 68c7d7ad --yes    # one id or several; sandbox ids go to `oh sandbox`
 oh conv tags 68c7d7ad --set team=platform
 oh conv download 68c7d7ad -o ./trajectories
 
@@ -119,6 +119,18 @@ done
 `--start` resumes a stopped cloud sandbox before running (a no-op locally, where
 there is no sandbox to start), so the loop works on either plane without the
 caller knowing which. It is opt-in because a cold start can take a minute.
+
+`conv delete` takes the same list, so a cleanup is one call rather than a loop:
+
+```bash
+# read the list first; delete resolves every id before removing any, so a typo
+# in the batch deletes nothing
+oh conv list --status finished --until 7d --ids --limit 1000
+oh conv delete --yes $(oh conv list --status finished --until 7d --ids --limit 1000)
+```
+
+It keeps going past a refusal (reporting it on stderr) and exits `1` if any
+deletion failed; a single id keeps its old output and error contract.
 
 A local agent server creates each conversation's workspace at
 `~/workspace/project/<id>`, and deleting the conversation leaves the directory

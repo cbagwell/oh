@@ -2760,6 +2760,96 @@ def test_sandbox_list_says_stopped_for_a_paused_sandbox(monkeypatch):
     assert "paused" not in result.output
 
 
+def _delete_harness(monkeypatch, *, titles=None, refusals=(), missing=()):
+    """Point `conv delete` at a target that records ids and can refuse some."""
+    from oh.cli import conv_actions
+
+    titles = titles or {}
+    deleted: list[str] = []
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def conversation(self, value):
+            if value in missing:
+                raise targets_mod.NotFound(f"not found: {value}")
+            return Conversation(id=value.ljust(32, "0"), title=titles.get(value, "Doomed"))
+
+        def delete(self, conversation_id):
+            if conversation_id[:2] in refusals:
+                raise targets_mod.TargetError(f"{conversation_id[:2]} is archived")
+            deleted.append(conversation_id)
+
+    monkeypatch.setattr(conv_actions, "load_resolved", lambda arg: SimpleNamespace(host=object()))
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeTarget())
+    return deleted
+
+
+def test_conv_delete_takes_several_ids(monkeypatch):
+    deleted = _delete_harness(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "delete", "aa", "bb", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert [cid[:2] for cid in deleted] == ["aa", "bb"]
+    assert result.output.count("deleted") == 2
+
+
+def test_conv_delete_drops_a_repeated_id(monkeypatch):
+    deleted = _delete_harness(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "delete", "aa", "aa", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert [cid[:2] for cid in deleted] == ["aa"]
+
+
+def test_conv_delete_resolves_every_id_before_deleting_any(monkeypatch):
+    deleted = _delete_harness(monkeypatch, missing={"bb"})
+
+    result = CliRunner().invoke(main, ["conv", "delete", "aa", "bb", "--yes"])
+
+    assert result.exit_code == 1
+    assert "not found: bb" in result.output
+    assert deleted == []
+
+
+def test_conv_delete_keeps_going_after_one_refusal(monkeypatch):
+    deleted = _delete_harness(monkeypatch, refusals={"aa"})
+
+    result = CliRunner().invoke(main, ["conv", "delete", "aa", "bb", "--yes"])
+
+    assert result.exit_code == 1
+    assert "aa".ljust(32, "0") in result.stderr
+    assert "archived" in result.stderr
+    assert [cid[:2] for cid in deleted] == ["bb"]
+
+
+def test_conv_delete_single_id_json_keeps_its_shape(monkeypatch):
+    _delete_harness(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "delete", "aa", "--yes", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"conversation_id": "aa".ljust(32, "0"), "deleted": True}
+
+
+def test_conv_delete_several_ids_json_batches_the_result(monkeypatch):
+    _delete_harness(monkeypatch, refusals={"aa"})
+
+    result = CliRunner().invoke(main, ["conv", "delete", "aa", "bb", "--yes", "--json"])
+
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)
+    assert payload["deleted"] == ["bb".ljust(32, "0")]
+    assert payload["failed"][0]["conversation_id"] == "aa".ljust(32, "0")
+    assert "archived" in payload["failed"][0]["error"]
+
+
 def test_conv_delete_without_yes_refuses_when_stdin_is_not_a_tty(monkeypatch):
     from oh.cli import conv_actions
 

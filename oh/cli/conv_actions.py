@@ -234,29 +234,70 @@ def conv_tags(
         ui.warn(f"the server kept its own value for {ui.escape(repr(key))} (server-owned tag)")
 
 
+def _unique_by_id(items: list[targets.Conversation]) -> list[targets.Conversation]:
+    """Drop repeated ids, keeping the order they were given in."""
+    by_id: dict[str, targets.Conversation] = {}
+    for item in items:
+        by_id.setdefault(item.id, item)
+    return list(by_id.values())
+
+
 @conv.command("delete")
-@click.argument("conversation", required=True)
+@click.argument("conversation", nargs=-1, required=True)
 @click.option("--yes", is_flag=True, help="Do not ask for confirmation.")
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.pass_context
 @handles_errors
-def conv_delete(ctx: click.Context, conversation: str, yes: bool, host_arg: str | None) -> None:
-    """Delete a conversation (sandbox ids go to `oh sandbox delete`)."""
+def conv_delete(
+    ctx: click.Context, conversation: tuple[str, ...], yes: bool, host_arg: str | None
+) -> None:
+    """Delete conversations (sandbox ids go to `oh sandbox delete`)."""
     if not yes and not sys.stdin.isatty():
         raise UsageError("refusing to delete without a confirmation prompt; pass --yes")
+    as_json = ctx.obj["json"]
     resolved = load_resolved(host_arg)
     with targets.target_for(resolved.host) as target:
-        item = _conversation_only(target, conversation)
+        # Resolve every id before deleting any: a typo or an ambiguous prefix
+        # must not leave the batch half-applied.
+        items = _unique_by_id([_conversation_only(target, value) for value in conversation])
         if not yes:
-            title = truncate(item.title or "(untitled)", 60)
-            click.confirm(f"delete conversation {item.id} ({title})?", abort=True)
-        target.delete(item.id)
+            if len(items) == 1:
+                title = truncate(items[0].title or "(untitled)", 60)
+                click.confirm(f"delete conversation {items[0].id} ({title})?", abort=True)
+            else:
+                for item in items:
+                    ui.note(f"{item.id}  {truncate(item.title or '(untitled)', 60)}")
+                click.confirm(f"delete {len(items)} conversations?", abort=True)
+        results: list[tuple[targets.Conversation, str | None]] = []
+        for item in items:
+            try:
+                target.delete(item.id)
+            except targets.TargetError as exc:
+                # One refusal does not stop the rest: report it and carry on.
+                # A single id reports through the normal error path below.
+                results.append((item, str(exc)))
+                if len(items) > 1:
+                    ui.warn(f"{item.id}: {exc}")
+                continue
+            results.append((item, None))
+            if not as_json:
+                ui.success(f"deleted [host]{item.id}[/]")
 
-    payload = {"conversation_id": item.id, "deleted": True}
-    if ctx.obj["json"]:
-        click.echo(jsonlib.dumps(payload, indent=2))
+    failures = [(item.id, error) for item, error in results if error]
+    if len(items) == 1:
+        # One id keeps the old contract: the error surfaces, nothing is batched.
+        if failures:
+            raise targets.TargetError(failures[0][1])
+        payload = {"conversation_id": items[0].id, "deleted": True}
     else:
-        ui.success(f"deleted [host]{item.id}[/]")
+        payload = {
+            "deleted": [item.id for item, error in results if not error],
+            "failed": [{"conversation_id": cid, "error": error} for cid, error in failures],
+        }
+    if as_json:
+        click.echo(jsonlib.dumps(payload, indent=2))
+    if failures:
+        sys.exit(1)
 
 
 @conv.command("download")
