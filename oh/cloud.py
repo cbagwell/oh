@@ -452,6 +452,24 @@ class CloudTarget(Target):
     def api_keys(self) -> list[dict]:
         return self._request("GET", "/api/keys").json() or []
 
+    def current_api_key(self) -> dict | None:
+        """The key this credential is, or None when the host cannot say.
+
+        Best effort: an expired token 401s, and cookie auth answers 400.
+        """
+        try:
+            payload = self._get("/api/keys/current").json()
+        except TargetError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def api_key_record(self, key_id: int | str) -> dict | None:
+        """One key's record, matched by id; None when it is already gone."""
+        for item in self.api_keys():
+            if str(item.get("id")) == str(key_id):
+                return item
+        return None
+
     def create_api_key(self, name: str) -> dict:
         return self._request("POST", "/api/keys", json_body={"name": name}).json() or {}
 

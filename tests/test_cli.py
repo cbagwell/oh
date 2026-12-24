@@ -3186,3 +3186,440 @@ def test_global_host_reaches_auth_login():
 
     assert result.exit_code == 4
     assert "http://127.0.0.1:9" in result.output
+
+
+# -- API keys --------------------------------------------------------------
+
+EXPIRED_KEY = {
+    "id": 150071,
+    "name": "Device Link Access Key (P9MGD7NR)",
+    "created_at": "2026-12-17T03:40:49Z",
+    "expires_at": "2026-12-24T03:40:49Z",
+    "not_before": None,
+}
+LIVE_KEY = {
+    "id": 153023,
+    "name": "Device Link Access Key (CKD8BSKL)",
+    "created_at": "2026-12-24T22:28:25Z",
+    "expires_at": "2999-12-31T22:28:25Z",
+    "not_before": None,
+}
+
+
+def _key_cloud(tmp_path, monkeypatch, *, keys=None, current=153023, failures=()):
+    """A cloud host whose key endpoints are fakes; returns what was deleted."""
+    _write_host(
+        tmp_path, monkeypatch, name="cloud", kind="cloud", host="https://cloud.test", api_key="k"
+    )
+    seen = {"deleted": []}
+
+    class FakeCloud(targets_mod.CloudTarget):
+        def api_keys(self):
+            return [dict(item) for item in keys if item.get("id") not in seen["deleted"]]
+
+        def current_api_key(self):
+            return {"id": current} if current is not None else None
+
+        def delete_api_key(self, key_id):
+            if str(key_id) in failures:
+                raise targets_mod.TargetError(f"key {key_id} is gone")
+            seen["deleted"].append(int(key_id))
+
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeCloud(host))
+    return seen
+
+
+def test_key_list_shows_the_status_and_expiry(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY])
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "STATUS" in result.output
+    assert "EXPIRES" in result.output
+    assert "expired" in result.output
+    assert "active" in result.output
+    assert "2026-12-24 03:40" in result.output
+
+
+def test_key_list_filters_by_status(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY])
+
+    result = CliRunner().invoke(main, ["key", "list", "--status", "expired"])
+
+    assert result.exit_code == 0, result.output
+    assert "150071" in result.output
+    assert "153023" not in result.output
+
+
+def test_key_list_json_carries_the_derived_status(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY])
+
+    result = CliRunner().invoke(main, ["key", "list", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert [item["status"] for item in payload] == ["active", "expired"]
+    assert payload[0]["expires_at"] == LIVE_KEY["expires_at"]
+
+
+def test_key_list_ids_prints_one_id_per_line(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY])
+
+    result = CliRunner().invoke(main, ["key", "list", "--ids"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split() == ["153023", "150071"]
+
+
+def test_key_list_ids_composes_with_the_status_filter(tmp_path, monkeypatch):
+    """This is the pipe that feeds `key delete`; it must honour --status."""
+    _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY])
+
+    result = CliRunner().invoke(main, ["key", "list", "--status", "expired", "--ids"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split() == ["150071"]
+
+
+def test_key_list_ids_refuses_to_share_the_output_with_json(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY])
+
+    result = CliRunner().invoke(main, ["key", "list", "--ids", "--json"])
+
+    assert result.exit_code == 2
+    assert "pick one" in result.output
+
+
+def test_key_delete_takes_several_ids(tmp_path, monkeypatch):
+    seen = _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY])
+
+    result = CliRunner().invoke(main, ["key", "delete", "150071", "153023", "--yes", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["deleted"] == [150071, 153023]
+    assert json.loads(result.stdout) == {"deleted": ["150071", "153023"], "failed": []}
+
+
+def test_key_delete_dedupes_ids(tmp_path, monkeypatch):
+    seen = _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY])
+
+    result = CliRunner().invoke(main, ["key", "delete", "150071", "150071", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["deleted"] == [150071]
+
+
+def test_key_delete_keeps_the_single_id_contract(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY])
+
+    result = CliRunner().invoke(main, ["key", "delete", "150071", "--yes", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"id": "150071", "deleted": True}
+
+
+def test_key_delete_unknown_id_deletes_nothing(tmp_path, monkeypatch):
+    seen = _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY])
+
+    result = CliRunner().invoke(main, ["key", "delete", "150071", "999999", "--yes"])
+
+    assert result.exit_code == 2
+    assert "no such API key: 999999" in result.output
+    assert seen["deleted"] == []
+
+
+def test_key_delete_refuses_without_yes_when_piped(tmp_path, monkeypatch):
+    seen = _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY])
+
+    result = CliRunner().invoke(main, ["key", "delete", "150071"])
+
+    assert result.exit_code == 2
+    assert "pass --yes" in result.output
+    assert seen["deleted"] == []
+
+
+def test_key_delete_reports_a_failure_and_keeps_going(tmp_path, monkeypatch):
+    seen = _key_cloud(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY], failures={"150071"})
+
+    result = CliRunner().invoke(main, ["key", "delete", "150071", "153023", "--yes", "--json"])
+
+    assert result.exit_code == 1
+    assert seen["deleted"] == [153023]
+    payload = json.loads(result.stdout)
+    assert payload["deleted"] == ["153023"]
+    assert payload["failed"] == [{"id": "150071", "error": "key 150071 is gone"}]
+
+
+def test_key_delete_warns_before_removing_the_credential_in_use(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[LIVE_KEY], current=153023)
+
+    result = CliRunner().invoke(main, ["key", "delete", "153023", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert "logs `oh` out of this host" in result.output
+
+
+# -- auth refresh ----------------------------------------------------------
+
+NEW_KEY = {
+    "id": 154000,
+    "name": "Device Link Access Key (NEWCODE1)",
+    "created_at": "2026-12-24T22:28:25Z",
+    "expires_at": "2999-12-31T22:28:25Z",
+    "not_before": None,
+}
+
+
+def _refresh_harness(
+    tmp_path,
+    monkeypatch,
+    *,
+    keys,
+    current_ids,
+    host_kwargs=None,
+    verify_raises=None,
+    list_raises=None,
+):
+    """A cloud host plus fake device flow; returns the FakeCloud state."""
+    from oh import config as cfglib
+    from oh.cli import auth as auth_cli
+
+    kwargs = {
+        "name": "cloud",
+        "kind": "cloud",
+        "host": "https://cloud.test",
+        "api_key": "old-token",
+        **({"key_id": 150071} if host_kwargs is None else host_kwargs),
+    }
+    _write_host(tmp_path, monkeypatch, **kwargs)
+    original_id = cfglib.load().get("cloud").id
+
+    seen = {"deleted": [], "probes": 0, "device_calls": 0}
+
+    class FakeCloud(targets_mod.CloudTarget):
+        def api_keys(self):
+            if list_raises is not None:
+                raise list_raises
+            return [dict(item) for item in keys if item.get("id") not in seen["deleted"]]
+
+        def current_api_key(self):
+            # `current_ids` is consumed one call at a time: the probe before the
+            # refresh sees the old token's key, later calls see the new one.
+            index = min(seen["probes"], len(current_ids) - 1)
+            seen["probes"] += 1
+            return {"id": current_ids[index]} if current_ids[index] is not None else None
+
+        def delete_api_key(self, key_id):
+            seen["deleted"].append(int(key_id))
+
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeCloud(host))
+
+    def fake_device_login(base, **kwargs):
+        seen["device_calls"] += 1
+        return "new-token"
+
+    def fake_verify(host, key=None, **kwargs):
+        if verify_raises is not None:
+            raise verify_raises
+        return {"kind": "cloud", "user": {"email": "chris@example.com"}, "is_saas": True}
+
+    monkeypatch.setattr(auth_cli.authlib, "device_login", fake_device_login)
+    monkeypatch.setattr(auth_cli.authlib, "verify", fake_verify)
+    seen["original_id"] = original_id
+    return seen
+
+
+def test_auth_refresh_replaces_the_credential_and_retires_the_expired_key(tmp_path, monkeypatch):
+    from oh import config as cfglib
+
+    seen = _refresh_harness(
+        tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY], current_ids=[153023]
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh"])
+
+    assert result.exit_code == 0, result.output
+    host = cfglib.load().get("cloud")
+    assert host.api_key == "new-token"
+    assert host.key_id == 153023
+    assert host.connection_revision == 1
+    assert host.id == seen["original_id"], "the host keeps its identity"
+    assert host.account == "chris@example.com"
+    assert seen["deleted"] == [150071], "only the expired key is removed"
+    assert "removed expired key 150071" in result.output
+
+
+def test_auth_refresh_keeps_a_still_valid_old_key(tmp_path, monkeypatch):
+    """It may be in use on another machine, so it is reported, not deleted."""
+    from oh import config as cfglib
+
+    seen = _refresh_harness(
+        tmp_path,
+        monkeypatch,
+        keys=[LIVE_KEY, NEW_KEY],
+        # `key_id` is already known, so the only probe is the post-refresh one
+        # with the new token.
+        current_ids=[154000],
+        host_kwargs={"key_id": 153023},
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["deleted"] == []
+    assert cfglib.load().get("cloud").key_id == 154000
+    assert "still valid" in result.output
+    assert "oh key delete 153023" in result.output
+
+
+def test_auth_refresh_honours_no_prune(tmp_path, monkeypatch):
+    from oh import config as cfglib
+
+    seen = _refresh_harness(
+        tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY], current_ids=[153023]
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh", "--no-prune"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["deleted"] == []
+    assert cfglib.load().get("cloud").api_key == "new-token"
+    assert "--no-prune" in result.output
+
+
+def test_auth_refresh_finds_the_old_key_when_the_host_predates_key_id(tmp_path, monkeypatch):
+    """A host logged in before `key_id` existed asks while the old token works."""
+    from oh import config as cfglib
+
+    seen = _refresh_harness(
+        tmp_path,
+        monkeypatch,
+        keys=[EXPIRED_KEY, LIVE_KEY],
+        current_ids=[150071, 153023],
+        host_kwargs={"key_id": None},
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["probes"] == 2, "one probe with the old token, one with the new"
+    assert seen["deleted"] == [150071]
+    assert cfglib.load().get("cloud").key_id == 153023
+
+
+def test_auth_refresh_saves_nothing_when_the_new_token_is_rejected(tmp_path, monkeypatch):
+    from oh import auth as authlib
+    from oh import config as cfglib
+
+    _refresh_harness(
+        tmp_path,
+        monkeypatch,
+        keys=[EXPIRED_KEY],
+        current_ids=[150071],
+        verify_raises=authlib.AuthError("cloud key rejected"),
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh"])
+
+    assert result.exit_code == 4
+    assert "rejected" in result.output
+    host = cfglib.load().get("cloud")
+    assert host.api_key == "old-token", "the working credential is left untouched"
+    assert host.connection_revision == 0
+
+
+def test_auth_refresh_refuses_a_source_backed_host(tmp_path, monkeypatch):
+    _write_host(
+        tmp_path,
+        monkeypatch,
+        name="cloud",
+        kind="cloud",
+        host="https://cloud.test",
+        source="env:CLOUD_TOKEN",
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh", "cloud"])
+
+    assert result.exit_code == 2
+    assert "env:CLOUD_TOKEN" in result.output
+    assert "nothing to refresh" in result.output
+
+
+def test_auth_refresh_refuses_a_local_host(tmp_path, monkeypatch):
+    _write_host(
+        tmp_path,
+        monkeypatch,
+        name="local",
+        kind="local",
+        host="http://localhost:8000",
+        api_key="session-key",
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh", "local"])
+
+    assert result.exit_code == 2
+    assert "not renewable" in result.output
+
+
+def test_auth_refresh_names_the_current_host_when_none_is_given(tmp_path, monkeypatch):
+    from oh import config as cfglib
+
+    _refresh_harness(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY], current_ids=[153023])
+
+    result = CliRunner().invoke(main, ["auth", "refresh", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["name"] == "cloud"
+    assert payload["key_id"] == 153023
+    assert payload["removed_key"]["id"] == 150071
+    assert payload["kept_key"] is None
+    assert payload["config"] == str(cfglib.config_path())
+
+
+def test_auth_refresh_survives_a_key_listing_failure(tmp_path, monkeypatch):
+    """Retiring the old key is best effort: the refresh already succeeded."""
+    from oh import config as cfglib
+
+    _refresh_harness(
+        tmp_path,
+        monkeypatch,
+        keys=[EXPIRED_KEY, LIVE_KEY],
+        current_ids=[153023],
+        list_raises=targets_mod.TargetError("cannot list keys (503)"),
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh"])
+
+    assert result.exit_code == 0, result.output
+    assert "Refreshed cloud" in result.output
+    assert cfglib.load().get("cloud").api_key == "new-token"
+    assert "could not retire key 150071" in result.output
+
+
+def test_auth_login_suggests_refresh_for_an_existing_host(tmp_path, monkeypatch):
+    """The collision error must name the new verb, not just say "no"."""
+    import httpx
+
+    from oh.cli import auth as auth_cli
+
+    _write_host(tmp_path, monkeypatch, name="cloud", kind="cloud", host="https://app.all-hands.dev")
+
+    def handler(request):
+        if request.url.path == "/api/v1/users/me":
+            return httpx.Response(401, json={"detail": "unauthenticated"})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    monkeypatch.setattr(
+        auth_cli,
+        "http_client",
+        lambda timeout=15.0: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    result = CliRunner().invoke(
+        main, ["auth", "login", "--host", "https://app.all-hands.dev", "--api-key", "k"]
+    )
+
+    assert result.exit_code == 2
+    assert "oh auth refresh cloud" in result.output

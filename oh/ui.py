@@ -46,6 +46,11 @@ STATUS_STYLES = {
     "error": "red",
     "stuck": "red",
     "failed": "red",
+    # API keys (`oh key list`): a live credential, one that is not yet valid,
+    # and one that no longer works and is worth deleting.
+    "active": "green",
+    "pending": "yellow",
+    "expired": "red",
 }
 
 

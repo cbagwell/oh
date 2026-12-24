@@ -104,6 +104,10 @@ class Host:
     is_saas: bool | None = None
     last_verified: str | None = None
     connection_revision: int = 0
+    # Which remote API key this credential is. Recorded because an expired
+    # token can no longer answer `/api/keys/current`, and `auth refresh` needs
+    # the id to retire the dead key it is replacing.
+    key_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -117,6 +121,8 @@ class Host:
             data["auth"]["api_key"] = self.api_key
         if self.source:
             data["auth"]["source"] = self.source
+        if self.key_id is not None:
+            data["key_id"] = self.key_id
         for key in ("account", "is_saas", "last_verified"):
             value = getattr(self, key)
             if value is not None:
@@ -134,6 +140,13 @@ class Host:
             revision = int(revision)
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"host {name!r} has a non-numeric connection_revision") from exc
+        # `key_id` is advisory metadata, not identity: a bad value is dropped
+        # rather than failing the whole config the way a bad revision does.
+        key_id = data.get("key_id")
+        try:
+            key_id = int(key_id) if key_id is not None else None
+        except (TypeError, ValueError):
+            key_id = None
         return cls(
             name=name,
             kind=data.get("kind", "local"),
@@ -146,6 +159,7 @@ class Host:
             is_saas=data.get("is_saas"),
             last_verified=data.get("last_verified"),
             connection_revision=revision,
+            key_id=key_id,
         )
 
 

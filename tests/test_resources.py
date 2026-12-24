@@ -113,3 +113,38 @@ def test_llm_base_url_only_for_saas():
         ).llm_base_url()
         is None
     )
+
+
+def test_cloud_current_api_key_is_best_effort():
+    """An expired token 401s and cookie auth 400s: neither is an error here."""
+
+    def handler(request):
+        return httpx.Response(401, json={"detail": "expired"})
+
+    with make_client(handler) as client:
+        assert CloudTarget(cloud_host(), client).current_api_key() is None
+
+
+def test_cloud_current_api_key_returns_the_record():
+    def handler(request):
+        assert request.url.path == "/api/keys/current"
+        return httpx.Response(200, json={"id": 7, "name": "k", "auth_type": "bearer"})
+
+    with make_client(handler) as client:
+        assert CloudTarget(cloud_host(), client).current_api_key()["id"] == 7
+
+
+def test_cloud_api_key_record_matches_ids_as_text():
+    """Ids come back as ints but are typed as strings on the command line."""
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json=[{"id": 1, "name": "a"}, {"id": 2, "name": "b"}])
+
+    with make_client(handler) as client:
+        target = CloudTarget(cloud_host(), client)
+        assert target.api_key_record("2")["name"] == "b"
+        assert target.api_key_record(3) is None
+
+    assert seen == ["/api/keys", "/api/keys"]
