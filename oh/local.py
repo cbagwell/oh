@@ -39,6 +39,8 @@ class LocalTarget(Target):
             created_at=item.get("created_at"),
             updated_at=item.get("updated_at"),
             ui_url=f"{self.base}/conversations/{item.get('id')}",
+            parent_id=item.get("parent_conversation_id"),
+            child_ids=item.get("sub_conversation_ids") or [],
             tags=item.get("tags") or {},
             raw=item,
         )

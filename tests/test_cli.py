@@ -1342,6 +1342,84 @@ def test_conv_find_scan_zero_walks_every_conversation(monkeypatch):
     assert result.exit_code == 0, result.output
 
 
+def test_conv_find_asks_the_plane_for_sub_conversations(monkeypatch):
+    """A search must reach children: the cloud list hides them by default."""
+    from oh.targets import MessageMatches
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def find(self, filters, limit=20):
+            seen["with_children"] = filters.with_children
+            return []
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(0)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["with_children"] is True
+
+
+def test_conv_find_drops_a_total_the_plane_cannot_count(monkeypatch):
+    """`/count` cannot include children, so it covers less than the scan walked."""
+    from oh.targets import Conversation, MessageMatches
+
+    class FakeTarget(_FakeTargetBase):
+        COUNTS_SUB_CONVERSATIONS = False
+
+        def find(self, filters, limit=20):
+            return [Conversation(id="c1" * 16, title="Squash work")]
+
+        def count(self, filters):
+            return 143
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(0)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["total"] is None
+    assert payload["truncated"] is False
+
+
+def test_conv_find_flags_a_full_window_when_it_cannot_count(monkeypatch):
+    """A missing total must not read as "nothing was cut" — a full window is partial."""
+    from oh.targets import Conversation, MessageMatches
+
+    class FakeTarget(_FakeTargetBase):
+        COUNTS_SUB_CONVERSATIONS = False
+
+        def find(self, filters, limit=20):
+            return [Conversation(id=f"{index:032x}", title=f"c{index}") for index in range(limit)]
+
+        def count(self, filters):
+            return 99
+
+        def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
+            return MessageMatches(0)
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "find", "squash", "--scan", "2"])
+
+    assert result.exit_code == 0, result.output
+    assert "raise --scan" in result.output
+
+    payload = json.loads(
+        CliRunner().invoke(main, ["conv", "find", "squash", "--scan", "2", "--json"]).stdout
+    )
+    assert payload["total"] is None
+    assert payload["truncated"] is True
+
+
 def test_conv_find_reports_no_hits(monkeypatch):
     from oh.targets import Conversation, MessageMatches
 
@@ -3623,3 +3701,228 @@ def test_auth_login_suggests_refresh_for_an_existing_host(tmp_path, monkeypatch)
 
     assert result.exit_code == 2
     assert "oh auth refresh cloud" in result.output
+
+
+# -- parent/child tree -----------------------------------------------------
+
+
+def _tree_target(monkeypatch, items, *, counts_children=True):
+    """A target that serves `items` in order and applies the real filters."""
+
+    class FakeTarget(_FakeTargetBase):
+        HAS_REPOS = False
+        COUNTS_SUB_CONVERSATIONS = counts_children
+        SERVER_FILTERS = frozenset()
+
+        def find(self, filters=None, limit=30):
+            filters = filters or targets_mod.Filters()
+            return [item for item in items if self._matches(item, filters)][:limit]
+
+        def count(self, filters=None):
+            return len(items)
+
+        def resolve_id(self, value, max_scan=500):
+            return value
+
+        def get(self, conversation_id):
+            return next(item for item in items if item.id == conversation_id)
+
+    target = FakeTarget()
+    _fake_target(monkeypatch, target)
+    return target
+
+
+def _tree_items():
+    return [
+        Conversation(id="aaaaaaaa-1", title="newest", updated_at="2026-12-24T00:00:00Z"),
+        Conversation(id="bbbbbbbb-2", title="parent", updated_at="2026-12-23T00:00:00Z"),
+        Conversation(
+            id="cccccccc-3",
+            title="child one",
+            parent_id="bbbbbbbb-2",
+            updated_at="2026-12-19T00:00:00Z",
+        ),
+        Conversation(
+            id="dddddddd-4",
+            title="child two",
+            parent_id="bbbbbbbb-2",
+            updated_at="2026-12-18T00:00:00Z",
+        ),
+        Conversation(
+            id="eeeeeeee-5",
+            title="orphan",
+            parent_id="ffffffff-9",
+            updated_at="2026-12-17T00:00:00Z",
+        ),
+    ]
+
+
+def test_conv_list_tree_nests_children_and_counts_them(monkeypatch):
+    _tree_target(monkeypatch, _tree_items())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--tree", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    lines = [line for line in result.output.splitlines() if line.strip()]
+    # Header, then newest / parent / its two children / the orphan.
+    assert [line.split()[0] for line in lines[1:]] == [
+        "aaaaaaaa",
+        "bbbbbbbb",
+        "├─",
+        "└─",
+        "eeeeeeee",
+    ]
+    assert "(2 children)" in result.output
+    assert "cccccccc" in lines[3] and "child one" in lines[3]
+    assert "dddddddd" in lines[4]
+
+
+def test_conv_list_flat_by_default_keeps_the_old_order(monkeypatch):
+    _tree_target(monkeypatch, _tree_items())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    assert "├─" not in result.output
+    assert "(2 children)" not in result.output
+    ids = [line.split()[0] for line in result.output.splitlines()[1:] if line.strip()]
+    assert ids == ["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee"]
+
+
+def test_conv_list_tree_asks_for_children_and_drops_the_dishonest_total(monkeypatch):
+    """The cloud count cannot see children, so `--tree` must not print a total."""
+
+    class FakeTarget(_FakeTargetBase):
+        HAS_REPOS = True
+        COUNTS_SUB_CONVERSATIONS = False
+        SERVER_FILTERS = frozenset()
+
+        def find(self, filters=None, limit=30):
+            return _tree_items()
+
+        def count(self, filters=None):
+            return 99
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--tree", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["total"] is None
+    assert payload["truncated"] is False
+
+
+def test_conv_list_tree_json_stays_flat_with_the_links(monkeypatch):
+    _tree_target(monkeypatch, _tree_items())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--tree", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert [item["id"] for item in payload["conversations"]] == [
+        "aaaaaaaa-1",
+        "bbbbbbbb-2",
+        "cccccccc-3",
+        "dddddddd-4",
+        "eeeeeeee-5",
+    ]
+    child = payload["conversations"][2]
+    assert child["parent_conversation_id"] == "bbbbbbbb-2"
+
+
+def test_conv_list_parent_shows_only_that_conversations_children(monkeypatch):
+    _tree_target(monkeypatch, _tree_items())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--parent", "bbbbbbbb-2", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    ids = [line.split()[0] for line in result.output.splitlines()[1:] if line.strip()]
+    assert ids == ["cccccccc", "dddddddd"]
+
+
+def test_conv_list_roots_hides_every_child(monkeypatch):
+    _tree_target(monkeypatch, _tree_items())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--roots", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    ids = [line.split()[0] for line in result.output.splitlines()[1:] if line.strip()]
+    # `--roots` asks for rows whose parent field is empty, which stays true no
+    # matter what the window loaded. `eeeeeeee` names a parent, so it is a child
+    # here even though `--tree` would render it at the top level as an orphan.
+    assert ids == ["aaaaaaaa", "bbbbbbbb"]
+
+
+def test_conv_list_refuses_roots_with_parent(monkeypatch):
+    _tree_target(monkeypatch, _tree_items())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--roots", "--parent", "bbbbbbbb-2"])
+
+    assert result.exit_code == 2
+    assert "pick one" in result.output
+
+
+def test_conv_list_tree_says_when_children_fell_outside_the_window(monkeypatch):
+    """A parent's count is window-scoped, so say so instead of letting it mislead.
+
+    The local plane reports every child id on the row, so the shortfall is exact.
+    """
+    items = _tree_items()
+    items[1].child_ids = ["cccccccc-3", "dddddddd-4"]  # the parent knows both
+    _tree_target(monkeypatch, items)
+
+    result = CliRunner().invoke(main, ["conv", "list", "--tree", "--limit", "3"])
+
+    assert result.exit_code == 0, result.output
+    assert "(1 child)" in result.output
+    assert "1 sub-conversation of these parents is outside this window" in result.output
+
+
+def test_conv_list_tree_stays_quiet_when_it_cannot_know(monkeypatch):
+    """A cloud search row carries no child ids, so there is nothing to compare."""
+    _tree_target(monkeypatch, _tree_items())  # child_ids left empty, like cloud
+
+    result = CliRunner().invoke(main, ["conv", "list", "--tree", "--limit", "3"])
+
+    assert result.exit_code == 0, result.output
+    assert "outside this window" not in result.output
+
+
+def test_conv_list_tree_ids_print_in_tree_order(monkeypatch):
+    _tree_target(monkeypatch, _tree_items())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--tree", "--ids"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split() == [
+        "aaaaaaaa-1",
+        "bbbbbbbb-2",
+        "cccccccc-3",
+        "dddddddd-4",
+        "eeeeeeee-5",
+    ]
+
+
+def test_conv_show_prints_the_parent_and_children(monkeypatch):
+    items = [
+        Conversation(id="bbbbbbbb-2", title="parent", child_ids=["cccccccc-3"]),
+    ]
+    _tree_target(monkeypatch, items)
+
+    result = CliRunner().invoke(main, ["conv", "show", "bbbbbbbb-2"])
+
+    assert result.exit_code == 0, result.output
+    assert "- parent: -" in result.output
+    assert "- children: cccccccc-3" in result.output
+
+
+def test_conv_show_prints_the_parent_of_a_child(monkeypatch):
+    items = [Conversation(id="cccccccc-3", title="child", parent_id="bbbbbbbb-2")]
+    _tree_target(monkeypatch, items)
+
+    result = CliRunner().invoke(main, ["conv", "show", "cccccccc-3"])
+
+    assert result.exit_code == 0, result.output
+    assert "- parent: bbbbbbbb-2" in result.output
+    assert "- children: -" in result.output

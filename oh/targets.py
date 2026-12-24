@@ -35,11 +35,13 @@ from .models import (  # noqa: F401  (re-exported)
     LifecycleOutcome,
     MessageMatches,
     StartResult,
+    TreeRow,
     ensure_id,
     event_summary,
     event_text,
     is_archived,
     is_automation_conversation,
+    nest_conversations,
     parse_timestamp,
     sandbox_label,
 )

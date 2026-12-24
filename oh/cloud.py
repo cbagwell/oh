@@ -36,6 +36,7 @@ class CloudTarget(Target):
 
     HAS_SANDBOXES = True
     HAS_REPOS = True
+    COUNTS_SUB_CONVERSATIONS = False
     COUNT_PATH = "/api/v1/app-conversations/count"
     SERVER_FILTERS = frozenset({"title_contains", "tags", "since", "until"})
 
@@ -55,6 +56,8 @@ class CloudTarget(Target):
             or f"{self.base}/canvas/conversations/{item.get('id')}",
             agent_server_url=item.get("conversation_url"),
             trigger=item.get("trigger"),
+            parent_id=item.get("parent_conversation_id"),
+            child_ids=item.get("sub_conversation_ids") or [],
             tags=item.get("tags") or {},
             raw=item,
         )
@@ -71,6 +74,11 @@ class CloudTarget(Target):
             params["updated_at__gte"] = filters.since.isoformat()
         if filters.until:
             params["updated_at__lt"] = filters.until.isoformat()
+        if filters.with_children:
+            # Sub-conversations are excluded from the search unless asked for.
+            # `/count` has no such parameter (it counts roots only), which is why
+            # `COUNTS_SUB_CONVERSATIONS` is False here.
+            params["include_sub_conversations"] = "true"
         return params
 
     def _search(

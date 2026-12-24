@@ -40,6 +40,10 @@ class Target:
     #: Conversations here are identified by the repository they work on
     #: (`--repo`); elsewhere they are identified by their workspace directory.
     HAS_REPOS = False
+    #: Whether `count` covers sub-conversations. The cloud count endpoint takes
+    #: no `include_sub_conversations`, so a count of a tree-under-one-root set
+    #: would understate there; the agent server counts everything.
+    COUNTS_SUB_CONVERSATIONS = True
 
     def __init__(self, host: Host, client: httpx.Client | None = None) -> None:
         self.host = host
@@ -162,6 +166,10 @@ class Target:
                 return False
         if filters.archived is not None and filters.archived != is_archived(item):
             return False
+        if filters.children is not None and bool(item.parent_id) != filters.children:
+            return False
+        if filters.parent_id and item.parent_id != filters.parent_id:
+            return False
         stamp = parse_timestamp(item.updated_at)
         if filters.since and (stamp is None or stamp < filters.since):
             return False
@@ -241,7 +249,12 @@ class Target:
                 "or the full id from `oh conv list`"
             )
 
-        matches, scanned = self._scan_prefix(candidate, max_scan, self._server_params(Filters()))
+        # Scan with sub-conversations included: a prefix must resolve to the
+        # conversation it names whether or not that conversation is a child, and
+        # the cloud plane hides children from a search by default.
+        matches, scanned = self._scan_prefix(
+            candidate, max_scan, self._server_params(Filters(with_children=True))
+        )
         if len(matches) == 1:
             return matches[0].id
         if not matches:

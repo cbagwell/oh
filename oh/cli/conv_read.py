@@ -72,6 +72,24 @@ from .conv import _archived_label, _archived_partition, _snippet, conv
 )
 @click.option("--since", help="Only conversations updated since this time (7d, 12h, ISO date).")
 @click.option("--until", help="Only conversations updated before this time.")
+@click.option(
+    "--tree",
+    "tree",
+    is_flag=True,
+    help="Nest sub-conversations under their parent (JSON already carries the links).",
+)
+@click.option(
+    "--parent",
+    "parent_filter",
+    metavar="ID",
+    help="Only the direct sub-conversations of this conversation.",
+)
+@click.option(
+    "--roots",
+    "roots",
+    is_flag=True,
+    help="Only conversations that have no parent.",
+)
 @click.option("--limit", default=30, show_default=True, type=click.IntRange(min=1))
 @click.option("--wide", is_flag=True, help="Show every column regardless of terminal width.")
 @click.option(
@@ -97,12 +115,21 @@ def conv_list(
     active: bool,
     since: str | None,
     until: str | None,
+    tree: bool,
+    parent_filter: str | None,
+    roots: bool,
     limit: int,
     wide: bool,
     ids_only: bool,
 ) -> None:
     """List conversations."""
     as_json = ctx.obj["json"]
+    if roots and parent_filter:
+        raise UsageError("--roots and --parent select different rows; pick one")
+    # All three tree flags need sub-conversations in the result set: the cloud
+    # app server omits them by default, and `--roots`/`--parent` would then
+    # filter a set that can never contain a child.
+    wants_children = bool(tree or roots or parent_filter)
     filters = conversation_filters(
         status=status_filter,
         repo=repo_filter,
@@ -115,10 +142,14 @@ def conv_list(
         without_tags=without_tags,
         automations=automations,
         archived=_archived_partition(archived, active),
+        children=False if roots else None,
+        with_children=True if wants_children else None,
     )
     resolved = load_resolved(host_arg)
     with targets.target_for(resolved.host) as target:
         check_plane_filters(target, repo=repo_filter, workspace=workspace_filter)
+        if parent_filter:
+            filters.parent_id = target.resolve_id(parent_filter)
         items = target.find(filters, limit=limit)
         total = target.count(filters)
         has_repos = target.HAS_REPOS
@@ -127,13 +158,24 @@ def conv_list(
             # The plane counts before the client-side filters run, so the number
             # would overstate what this command can actually reach.
             total = None
+        if filters.with_children and not target.COUNTS_SUB_CONVERSATIONS:
+            # `/count` cannot see sub-conversations on this plane, so its number
+            # covers a smaller set than the search does.
+            total = None
 
     truncated = total is not None and total > limit
+    # One row per line either way; `--tree` only decides whether children are
+    # indented under their parent or listed flat in the same order.
+    tree_rows = (
+        targets.nest_conversations(items)
+        if tree
+        else [targets.TreeRow(item, "", 0) for item in items]
+    )
     if ids_only:
         if as_json:
             raise UsageError("--ids and --json are different outputs; pick one")
-        for item in items:
-            click.echo(item.id)
+        for row in tree_rows:
+            click.echo(row.conversation.id)
         # A loop over a silently truncated list skips rows, so say so on stderr:
         # stdout stays exactly one id per line. Without a total (client-side
         # filters hide it) a full window is all we can tell.
@@ -155,7 +197,8 @@ def conv_list(
         ui.warn("no conversations found")
         return
     width = ui.console.width
-    cols = [ui.Col("ID", width=8), ui.Col("TITLE")]
+    id_width = max([len(row.prefix) for row in tree_rows] + [0]) + 8
+    cols = [ui.Col("ID", width=id_width), ui.Col("TITLE")]
     if wide or width >= 70:
         cols.append(ui.Col("STATUS", width=8))
     if wide or width >= 92:
@@ -173,15 +216,33 @@ def conv_list(
 
     rows = []
     show_status = any(col.header == "STATUS" for col in cols)
-    for item in items:
+    for row in tree_rows:
+        item = row.conversation
         archived = targets.is_archived(item)
-        title = truncate(item.title or "(untitled)", title_budget)
+        # The UI puts the count on a "Child conversations (N)" row because its
+        # children are collapsed; a printed tree always shows them, so the count
+        # rides on the parent's title instead.
+        suffix = ""
+        if row.child_count:
+            plural = "ren" if row.child_count > 1 else ""
+            suffix = f" ({row.child_count} child{plural})"
+        title = truncate(item.title or "(untitled)", max(8, title_budget - len(suffix)))
         if archived and not show_status:
             title += " (archived)"
+        if suffix:
+            title_cell: ui.Cell = Text(title, style="dim" if archived else "")
+            title_cell.append(suffix, style="dim")
+        else:
+            title_cell = (title, "dim" if archived else "")
+        if row.prefix:
+            id_cell: ui.Cell = Text(row.prefix, style="dim")
+            id_cell.append(item.id[:8], style=ui.ID_STYLE)
+        else:
+            id_cell = (item.id[:8], ui.ID_STYLE)
         status = item.display_status() or "-"
         values: dict[str, ui.Cell] = {
-            "ID": (item.id[:8], ui.ID_STYLE),
-            "TITLE": (title, "dim" if archived else ""),
+            "ID": id_cell,
+            "TITLE": title_cell,
             "STATUS": ui.cell(status, ui.status_style(status)),
             "UPDATED": (short_time(item.updated_at), ui.META_STYLE),
             "REPO": ui.cell(truncate(item.repo or "-", 24), ui.ID_STYLE),
@@ -200,12 +261,27 @@ def conv_list(
         rows,
         width=ui.natural_width(cols, title_budget) if wide else None,
     )
+    # A parent's count is what this window holds, not what the conversation has:
+    # `--limit` (or a filter) can keep some of its children out of the result.
+    # The local plane reports every child id on the row, so the shortfall can be
+    # stated exactly; a cloud search row always carries an empty
+    # `sub_conversation_ids`, so there the window hints above are all we know.
+    rendered = {row.conversation.id: row.child_count for row in tree_rows}
+    outside = sum(max(0, len(item.child_ids) - rendered.get(item.id, 0)) for item in items)
+    hinted = truncated or (total is None and len(items) >= limit)
     if truncated:
         ui.console.print()
         ui.hint(f"showing {len(items)} of {total} total — raise --limit to {total} to reach them")
     elif total is None and len(items) >= limit:
         ui.console.print()
         ui.hint(f"showing {len(items)} — more may match; raise --limit to scan further")
+    if outside:
+        if not hinted:
+            ui.console.print()
+        ui.hint(
+            f"{outside} sub-conversation{'s' if outside > 1 else ''} of these parents "
+            f"{'are' if outside > 1 else 'is'} outside this window"
+        )
 
 
 @conv.command("show")
@@ -246,6 +322,10 @@ def conv_show(ctx: click.Context, conversation: str, host_arg: str | None) -> No
         rows.append(("repo", f"{item.repo}@{item.branch}" if item.repo else "-", ui.ID_STYLE))
     else:
         rows.append(("workspace", item.workspace or "-", ui.ID_STYLE))
+    rows += [
+        ("parent", item.parent_id or "-", ui.ID_STYLE),
+        ("children", ", ".join(item.child_ids) or "-", ui.ID_STYLE),
+    ]
     rows += [
         ("model", item.model or "-", ""),
         ("created", short_time(item.created_at), ui.META_STYLE),
@@ -384,6 +464,9 @@ def conv_find(
         without_tags=without_tags,
         automations=automations,
         archived=_archived_partition(archived, active),
+        # A search has to reach every conversation the plane can name, and the
+        # cloud app server leaves sub-conversations out of a search by default.
+        with_children=True,
     )
     resolved = load_resolved(host_arg)
     hits: list[tuple[targets.Conversation, targets.MessageMatches]] = []
@@ -393,6 +476,10 @@ def conv_find(
         candidates = target.find(filters, limit=scan or None)
         total = target.count(filters) if scan else None
         if filters.active_fields() - target.SERVER_FILTERS:
+            total = None
+        if filters.with_children and not target.COUNTS_SUB_CONVERSATIONS:
+            # `/count` cannot see sub-conversations here, so the number would
+            # cover a smaller set than the scan just walked.
             total = None
         if candidates:
             with ui.console.status(f"Searching {len(candidates)} conversations…") as spinner:
@@ -407,7 +494,10 @@ def conv_find(
                     if first or len(hits) >= limit:
                         break
 
-    partial = total is not None and total > scan
+    # A full window is all a plane that cannot count leaves us, and stopping
+    # there is still a partial search: the cloud cannot count sub-conversations,
+    # so `total` is None exactly where children are in scope.
+    partial = bool(scan) and (total > scan if total is not None else len(candidates) >= scan)
 
     if as_json:
         click.echo(
@@ -454,7 +544,12 @@ def conv_find(
             ui.note(f"stopped at --limit {limit}; raise it or narrow the filters")
     if partial:
         ui.console.print()
-        ui.hint(f"searched {len(candidates)} of {total} conversations — raise --scan to {total}")
+        if total is None:
+            ui.hint(f"searched {len(candidates)} — more may match; raise --scan")
+        else:
+            ui.hint(
+                f"searched {len(candidates)} of {total} conversations — raise --scan to {total}"
+            )
 
 
 def _name_set(values: tuple[str, ...]) -> set[str]:

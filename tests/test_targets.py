@@ -1139,3 +1139,150 @@ def test_api_key_status_treats_a_naive_timestamp_as_utc():
 
     now = datetime(2026, 12, 24, tzinfo=timezone.utc)
     assert api_key_status({"expires_at": "2020-01-01T00:00:00"}, now) == "expired"
+
+
+def _conv(cid, parent=None, updated="2026-12-20T00:00:00Z"):
+    return Conversation(id=cid, title=cid, parent_id=parent, updated_at=updated)
+
+
+def test_nest_conversations_keeps_the_parent_where_its_own_timestamp_put_it():
+    """Nesting must not reorder: a busy child does not pull its parent up.
+
+    This mirrors `nestSubConversations` in the cloud UI, which sorts the flat
+    list first and then moves children under their parent.
+    """
+    from oh.models import nest_conversations
+
+    items = [
+        _conv("newest"),
+        _conv("parent"),
+        _conv("child-a", parent="parent"),
+        _conv("child-b", parent="parent"),
+        _conv("older"),
+    ]
+
+    rows = nest_conversations(items)
+
+    assert [row.conversation.id for row in rows] == [
+        "newest",
+        "parent",
+        "child-a",
+        "child-b",
+        "older",
+    ]
+    assert [row.prefix for row in rows] == ["", "", "├─ ", "└─ ", ""]
+    assert rows[1].child_count == 2
+    assert rows[2].child_count == 0
+
+
+def test_nest_conversations_indents_grandchildren_under_their_branch():
+    from oh.models import nest_conversations
+
+    items = [
+        _conv("root"),
+        _conv("a", parent="root"),
+        _conv("a1", parent="a"),
+        _conv("b", parent="root"),
+    ]
+
+    rows = nest_conversations(items)
+
+    assert [(row.conversation.id, row.prefix) for row in rows] == [
+        ("root", ""),
+        ("a", "├─ "),
+        ("a1", "│  └─ "),
+        ("b", "└─ "),
+    ]
+
+
+def test_nest_conversations_leaves_an_orphan_at_the_top_level():
+    """A parent outside the window keeps its row: pagination must not hide it."""
+    from oh.models import nest_conversations
+
+    rows = nest_conversations([_conv("first"), _conv("lost", parent="not-loaded")])
+
+    assert [(row.conversation.id, row.prefix) for row in rows] == [
+        ("first", ""),
+        ("lost", ""),
+    ]
+
+
+def test_nest_conversations_survives_a_parent_cycle():
+    from oh.models import nest_conversations
+
+    items = [_conv("a", parent="b"), _conv("b", parent="a")]
+
+    rows = nest_conversations(items)
+
+    assert [row.conversation.id for row in rows] == ["a", "b"]
+    assert all(row.prefix == "" for row in rows)
+
+
+def test_nest_conversations_treats_a_self_parent_as_a_root():
+    from oh.models import nest_conversations
+
+    rows = nest_conversations([_conv("loop", parent="loop")])
+
+    assert rows[0].prefix == ""
+    assert rows[0].child_count == 0
+
+
+def test_conversation_json_carries_the_parent_link():
+    payload = Conversation(id="c1", parent_id="p1", child_ids=["c2", "c3"]).as_dict()
+
+    assert payload["parent_conversation_id"] == "p1"
+    assert payload["sub_conversation_ids"] == ["c2", "c3"]
+
+
+def test_filters_count_the_parent_fields_but_not_the_include_flag():
+    from oh.models import Filters
+
+    assert Filters(children=False).active_fields() == {"children"}
+    assert Filters(parent_id="p1").active_fields() == {"parent_id"}
+    # `with_children` shapes the request; it is not a filter, so it must not
+    # make the total dishonest.
+    assert Filters(with_children=True).active_fields() == set()
+
+
+def test_cloud_maps_the_parent_link():
+    item = dict(CLOUD_ITEM, parent_conversation_id="p1", sub_conversation_ids=["c2"])
+
+    def handler(request):
+        return httpx.Response(200, json={"items": [item], "next_page_id": None})
+
+    with make_client(handler) as client:
+        conversations, _ = CloudTarget(_cloud_host(), client)._search(10)
+
+    assert conversations[0].parent_id == "p1"
+    assert conversations[0].child_ids == ["c2"]
+
+
+def test_cloud_asks_for_sub_conversations_only_when_asked():
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json={"items": [], "next_page_id": None})
+
+    with make_client(handler) as client:
+        target = CloudTarget(_cloud_host(), client)
+        target.list(limit=1, params=target._server_params(Filters()))
+        target.list(limit=1, params=target._server_params(Filters(with_children=True)))
+
+    assert "include_sub_conversations" not in seen[0]
+    assert seen[1]["include_sub_conversations"] == "true"
+
+
+def test_resolve_id_scans_with_children_included():
+    """A child's prefix must resolve even where a search hides children."""
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json={"items": [], "next_page_id": None})
+
+    with make_client(handler) as client:
+        with pytest.raises(InvalidArgument):
+            CloudTarget(_cloud_host(), client).resolve_id("deadbeef")
+
+    assert seen[0]["include_sub_conversations"] == "true"
