@@ -31,6 +31,8 @@ oh auth login --host https://app.all-hands.dev   # cloud, via browser device flo
 oh auth login --host https://openhands.acme.internal --name acme   # self-hosted Enterprise
 oh auth status                         # every host, checked live
 oh auth switch acme                    # move the current host
+oh auth refresh                        # renew the current host's token in place
+oh auth refresh cloud --no-prune       # ...keeping the expired key it replaced
 ```
 
 Hosts are named entries in `~/.config/oh/config.yml` (`0600`), with a `kind`
@@ -86,6 +88,9 @@ oh sandbox list                  # cloud sandboxes, with warm/cold
 oh sandbox stop <id>             # the same pod pause as `oh conv stop`, addressed by sandbox id
 oh secret list | set NAME --value-stdin | unset NAME
 oh key list | create NAME | delete ID   # cloud *access* keys, not LLM keys
+oh key list --status expired            # active, pending or expired, as the UI shows it
+oh key list --status expired --ids      # one id per line, for a loop
+oh key list --status expired --ids | xargs oh key delete --yes   # the cleanup loop
 oh llm export                    # `eval "$(oh llm export)"`: LLM_API_KEY + LLM_BASE_URL
 oh llm export --shell fish       # posix (default), fish, powershell or cmd
 oh api /health                   # escape hatch: any path on the resolved host

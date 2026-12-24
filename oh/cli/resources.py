@@ -9,6 +9,7 @@ import sys
 import click
 
 from .. import targets, ui
+from ..models import API_KEY_STATUSES, api_key_status
 from .common import (
     UsageError,
     cloud_target,
@@ -156,39 +157,77 @@ def key_group() -> None:
 
 
 @key_group.command("list")
+@click.option(
+    "--status",
+    "status_filter",
+    type=click.Choice(API_KEY_STATUSES),
+    help="Only keys in this state (as the cloud UI shows it).",
+)
+@click.option(
+    "--ids",
+    "ids_only",
+    is_flag=True,
+    help="Print ids only, one per line, for shell loops (no jq needed).",
+)
+@click.option("--wide", is_flag=True, help="Show every column regardless of terminal width.")
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.pass_context
 @handles_errors
-def key_list(ctx: click.Context, host_arg: str | None) -> None:
-    """List API keys."""
+def key_list(
+    ctx: click.Context,
+    status_filter: str | None,
+    ids_only: bool,
+    wide: bool,
+    host_arg: str | None,
+) -> None:
+    """List API keys, newest first."""
     as_json = ctx.obj["json"]
+    if ids_only and as_json:
+        raise UsageError("--ids and --json are different outputs; pick one")
     resolved = load_resolved(host_arg)
     with cloud_target(resolved, "API keys") as target:
         items = target.api_keys()
 
+    # The server has no filter and no status column: both are derived here, the
+    # same way the cloud UI derives them.
+    keys = [{**item, "status": api_key_status(item)} for item in items]
+    keys.sort(key=lambda item: item.get("id") or 0, reverse=True)
+    if status_filter:
+        keys = [item for item in keys if item["status"] == status_filter]
+
+    if ids_only:
+        for item in keys:
+            click.echo(item.get("id"))
+        return
     if as_json:
-        click.echo(jsonlib.dumps(items, indent=2))
+        click.echo(jsonlib.dumps(keys, indent=2))
         return
-    if not items:
-        ui.warn("no API keys")
+    if not keys:
+        ui.warn("no API keys" + (f" in status {status_filter}" if status_filter else ""))
         return
-    ui.table(
-        [
-            ui.Col("ID", width=8),
-            ui.Col("NAME", width=36),
-            ui.Col("CREATED", width=16),
-            ui.Col("LAST USED", width=16),
-        ],
-        [
-            [
-                ui.cell(str(item.get("id", "-")), ui.ID_STYLE),
-                item.get("name") or "-",
-                (short_time(item.get("created_at")), ui.META_STYLE),
-                (short_time(item.get("last_used_at")), ui.META_STYLE),
-            ]
-            for item in items
-        ],
-    )
+
+    width = ui.console.width
+    cols = [
+        ui.Col("ID", width=8),
+        ui.Col("NAME", width=36),
+        ui.Col("STATUS", width=8),
+        ui.Col("EXPIRES", width=16),
+    ]
+    if wide or width >= 110:
+        cols.append(ui.Col("CREATED", width=16))
+        cols.append(ui.Col("LAST USED", width=16))
+    rows = []
+    for item in keys:
+        values = {
+            "ID": ui.cell(str(item.get("id", "-")), ui.ID_STYLE),
+            "NAME": item.get("name") or "-",
+            "STATUS": ui.cell(item["status"], ui.status_style(item["status"])),
+            "EXPIRES": (short_time(item.get("expires_at")), ui.META_STYLE),
+            "CREATED": (short_time(item.get("created_at")), ui.META_STYLE),
+            "LAST USED": (short_time(item.get("last_used_at")), ui.META_STYLE),
+        }
+        rows.append([values[col.header] for col in cols])
+    ui.table(cols, rows)
 
 
 @key_group.command("create")
@@ -212,23 +251,77 @@ def key_create(ctx: click.Context, name: str, host_arg: str | None) -> None:
 
 
 @key_group.command("delete")
-@click.argument("key_id")
+@click.argument("key_id", nargs=-1, required=True)
 @click.option("--yes", is_flag=True, help="Do not ask for confirmation.")
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.pass_context
 @handles_errors
-def key_delete(ctx: click.Context, key_id: str, yes: bool, host_arg: str | None) -> None:
-    """Delete an API key by id."""
+def key_delete(
+    ctx: click.Context, key_id: tuple[str, ...], yes: bool, host_arg: str | None
+) -> None:
+    """Delete API keys by id (`oh key list --ids` feeds this)."""
+    if not yes and not sys.stdin.isatty():
+        raise UsageError("refusing to delete without a confirmation prompt; pass --yes")
+    as_json = ctx.obj["json"]
+    wanted = list(dict.fromkeys(key_id))
     resolved = load_resolved(host_arg)
     with cloud_target(resolved, "API keys") as target:
+        # Resolve every id before deleting any: an unknown id must not leave the
+        # batch half-applied. One listing also names the keys in the prompt.
+        known = {str(item.get("id")): item for item in target.api_keys()}
+        unknown = [value for value in wanted if value not in known]
+        if unknown:
+            raise UsageError(
+                f"no such API key: {', '.join(unknown)}; ids come from `oh key list` on this host"
+            )
+        current = target.current_api_key() or {}
+        doomed = [known[value] for value in wanted]
+        self_deleting = [item for item in doomed if str(item.get("id")) == str(current.get("id"))]
+        if self_deleting:
+            ui.warn(
+                f"key {self_deleting[0].get('id')} is the credential this host is using; "
+                "deleting it logs `oh` out of this host"
+            )
         if not yes:
-            click.confirm(f"delete API key {key_id}?", abort=True)
-        target.delete_api_key(key_id)
+            if len(doomed) == 1:
+                item = doomed[0]
+                click.confirm(
+                    f"delete API key {item.get('id')} ({item.get('name') or '-'})?", abort=True
+                )
+            else:
+                for item in doomed:
+                    ui.note(f"{item.get('id')}  {item.get('name') or '-'} ({api_key_status(item)})")
+                click.confirm(f"delete {len(doomed)} API keys?", abort=True)
+        results: list[tuple[str, str | None]] = []
+        for item in doomed:
+            key_value = str(item.get("id"))
+            try:
+                target.delete_api_key(key_value)
+            except targets.TargetError as exc:
+                # One refusal does not stop the rest: report it and carry on.
+                results.append((key_value, str(exc)))
+                if len(doomed) > 1:
+                    ui.warn(f"{key_value}: {exc}")
+                continue
+            results.append((key_value, None))
+            if not as_json:
+                ui.success(f"deleted API key [key]{key_value}[/]")
 
-    if ctx.obj["json"]:
-        click.echo(jsonlib.dumps({"id": key_id, "deleted": True}))
+    failures = [(value, error) for value, error in results if error]
+    if len(results) == 1:
+        # One id keeps the old contract: the error surfaces, nothing is batched.
+        if failures:
+            raise targets.TargetError(failures[0][1])
+        payload = {"id": results[0][0], "deleted": True}
     else:
-        ui.success(f"deleted API key [key]{key_id}[/]")
+        payload = {
+            "deleted": [value for value, error in results if not error],
+            "failed": [{"id": value, "error": error} for value, error in failures],
+        }
+    if as_json:
+        click.echo(jsonlib.dumps(payload, indent=2))
+    if failures:
+        sys.exit(1)
 
 
 @main.group("llm")

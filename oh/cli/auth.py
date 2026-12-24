@@ -13,8 +13,9 @@ from rich.text import Text
 
 from .. import auth as authlib
 from .. import config as cfglib
-from .. import ui
+from .. import targets, ui
 from ..config import Host, derive_name, normalize_url
+from ..models import api_key_status
 from .common import (
     AuthRequired,
     UsageError,
@@ -52,6 +53,76 @@ def _check_credential_flags(api_key: str | None, stdin: bool, token_env: str | N
             f"--token-env {token_env} is not set; export it (or pass --api-key) "
             "so the credential can be verified"
         )
+
+
+def _device_authorize(base: str, no_browser: bool) -> str:
+    """Run the OAuth device flow and return the token it issues."""
+    with ui.console.status("Waiting for authorization…", spinner="dots"):
+        return authlib.device_login(
+            base,
+            echo=lambda message: ui.err_console.print(f"[dim]{message}[/]"),
+            open_browser=not no_browser,
+        )
+
+
+def _probe_key_id(host: Host) -> int | None:
+    """Which remote API key this credential is, when the host can still say.
+
+    Advisory metadata: a login must never fail because this lookup did, and an
+    already-expired token cannot answer at all (it 401s), which is why the id is
+    also recorded in the config for a later `auth refresh` to use.
+    """
+    if host.kind != "cloud":
+        return None
+    try:
+        with targets.target_for(host) as target:
+            record = target.current_api_key()
+        return int(record["id"]) if record and record.get("id") is not None else None
+    except Exception:  # best effort: no credential metadata is worth failing a login
+        return None
+
+
+def _account_of(info: dict) -> str | None:
+    """The account a `/users/me` payload names, by whichever field it fills."""
+    user = info.get("user") or {}
+    return (
+        user.get("email")
+        or user.get("username")
+        or (user.get("user") if isinstance(user.get("user"), str) else None)
+    )
+
+
+def _key_json(record: dict | None) -> dict | None:
+    """A key record as `key list --json` prints it, status included."""
+    return {**record, "status": api_key_status(record)} if record else None
+
+
+def _retire_old_key(
+    host: Host, old_key_id: int | None, *, prune: bool
+) -> tuple[dict | None, dict | None]:
+    """Delete the key `refresh` replaced, but only once it has expired.
+
+    A key that is still valid may be in use somewhere else (CI, another
+    machine), so it is reported and left alone: only a dead key is safe to
+    remove. Returns `(removed, kept)`.
+    """
+    if old_key_id is None or str(old_key_id) == str(host.key_id):
+        return None, None
+    try:
+        with targets.target_for(host) as target:
+            record = target.api_key_record(old_key_id)
+            if record is None:
+                return None, None
+            if not prune or api_key_status(record) != "expired":
+                return None, record
+            target.delete_api_key(old_key_id)
+    except targets.TargetError as exc:
+        # The new credential is already verified and saved, so retiring the old
+        # key is best effort: a failure here must not turn a good refresh into
+        # an error the user reads as "log in again".
+        ui.warn(f"could not retire key {old_key_id}: {exc}")
+        return None, None
+    return record, None
 
 
 @auth.command("login")
@@ -131,7 +202,9 @@ def auth_login(
     existing = cfg.hosts.get(resolved_name)
     if existing and not force:
         raise UsageError(
-            f"host {resolved_name!r} already exists; pass --name or --force to replace it"
+            f"host {resolved_name!r} already exists; "
+            f"run `oh auth refresh {resolved_name}` to renew its credential "
+            "(or pass --force to replace the host itself)"
         )
 
     source = source_for(api_key_stdin, token_env)
@@ -142,12 +215,7 @@ def auth_login(
         if discovered:
             source, key = discovered
     if key is None and kind == "cloud" and device_flow is not False:
-        with ui.console.status("Waiting for authorization…", spinner="dots"):
-            key = authlib.device_login(
-                base,
-                echo=lambda message: ui.err_console.print(f"[dim]{message}[/]"),
-                open_browser=not no_browser,
-            )
+        key = _device_authorize(base, no_browser)
         method = "device"
     if key is None:
         if not sys.stdin.isatty():
@@ -176,13 +244,9 @@ def auth_login(
 
     host.last_verified = cfglib.now_iso()
     if kind == "cloud":
-        user = info.get("user") or {}
-        host.account = (
-            user.get("email")
-            or user.get("username")
-            or (user.get("user") if isinstance(user.get("user"), str) else None)
-        )
+        host.account = _account_of(info)
         host.is_saas = info.get("is_saas")
+        host.key_id = _probe_key_id(host)
     cfg.add(host, use=use)
     path = cfglib.save(cfg)
 
@@ -214,6 +278,101 @@ def auth_login(
     else:
         ui.note(
             f"current host is {cfg.current_host}; run `oh auth switch {host.name}` to change it"
+        )
+
+
+@auth.command("refresh")
+@click.argument("name", required=False)
+@click.option("--no-prune", is_flag=True, help="Keep the expired key this host was using.")
+@click.option("--no-browser", is_flag=True, help="Do not open a browser during device flow.")
+@click.pass_context
+@handles_errors
+def auth_refresh(ctx: click.Context, name: str | None, no_prune: bool, no_browser: bool) -> None:
+    """Renew a host's credential in place, like `gh auth refresh`.
+
+    Same host, same name, new token: the entry keeps its identity and bumps its
+    revision. An expired key this host was using is deleted afterwards; a key
+    that is still valid is reported and left alone, because another machine or a
+    CI job may be using it.
+    """
+    as_json = ctx.obj["json"]
+    cfg = cfglib.load()
+    host_name = name or cfg.current_host
+    if not host_name:
+        raise AuthRequired("no hosts configured; run `oh auth login`")
+    host = cfg.get(host_name)
+    if host.source:
+        raise UsageError(
+            f"the credential for {host.name!r} lives in {host.source}; "
+            "`oh` re-reads it on every request, so there is nothing to refresh"
+        )
+    if host.kind != "cloud":
+        raise UsageError(
+            f"{host.name!r} is a local agent server, whose session key is not renewable; "
+            f"run `oh auth login --host {host.host} --force --api-key ...` to store a new one"
+        )
+
+    # Read the old key's id before the token is replaced: with the old token
+    # still in hand, a host that predates `key_id` can say which key it is.
+    old_key_id = host.key_id if host.key_id is not None else _probe_key_id(host)
+
+    key = _device_authorize(host.host, no_browser)
+    renewed = Host(
+        name=host.name,
+        kind=host.kind,
+        host=host.host,
+        auth_method="device",
+        api_key=key,
+    )
+    renewed.id = host.id
+    renewed.connection_revision = host.connection_revision + 1
+    try:
+        info = authlib.verify(renewed, key)
+    except authlib.AuthError as exc:
+        # Nothing is saved: the stored credential and the old key stay as they were.
+        raise AuthRequired(str(exc)) from exc
+
+    renewed.last_verified = cfglib.now_iso()
+    renewed.account = _account_of(info)
+    renewed.is_saas = info.get("is_saas")
+    renewed.key_id = _probe_key_id(renewed)
+    cfg.add(renewed)
+    path = cfglib.save(cfg)
+    removed, kept = _retire_old_key(renewed, old_key_id, prune=not no_prune)
+
+    if as_json:
+        click.echo(
+            jsonlib.dumps(
+                {
+                    "name": renewed.name,
+                    "kind": renewed.kind,
+                    "host": renewed.host,
+                    "auth": renewed.auth_method,
+                    "account": renewed.account,
+                    "key_id": renewed.key_id,
+                    "connection_revision": renewed.connection_revision,
+                    "removed_key": _key_json(removed),
+                    "kept_key": _key_json(kept),
+                    "current": cfg.current_host == renewed.name,
+                    "config": str(path),
+                },
+                indent=2,
+            )
+        )
+        return
+    ui.success(
+        f"Refreshed [host]{renewed.name}[/] at {renewed.host}"
+        f" [dim]({renewed.account or 'authenticated'})[/]"
+    )
+    ui.note(f"credential: stored in {path}")
+    if removed:
+        ui.note(f"removed expired key [key]{removed.get('id')}[/] ({removed.get('name') or '-'})")
+    elif kept:
+        detail = "kept: --no-prune" if no_prune else "kept: still valid"
+        ui.note(
+            f"old key [key]{kept.get('id')}[/] ({kept.get('name') or '-'}) {detail} "
+            f"until {str(kept.get('expires_at'))[:10] or 'unknown'}; "
+            f"remove it with `oh key delete {kept.get('id')}`"
         )
 
 

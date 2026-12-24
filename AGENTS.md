@@ -106,9 +106,23 @@ wins over the global one, then `OH_HOST`, then the configured current host.
 there, never with a per-command `try`/`except`. A failing command still prints
 its `--json` payload before the error line, so scripts get structure either way.
 
-**Destructive commands.** `conv delete`, `sandbox delete` and `secret unset`
-take `--yes`, confirm on a tty, and raise `UsageError` (exit 2) *before* any
-request when stdin is not a tty. New destructive commands follow that shape.
+**Destructive commands.** `conv delete`, `sandbox delete`, `secret unset` and
+`key delete` take `--yes`, confirm on a tty, and raise `UsageError` (exit 2)
+*before* any request when stdin is not a tty. New destructive commands follow
+that shape. A command that takes several ids resolves every one before deleting
+any (`key delete`, `conv delete`): a typo must not leave the batch half-applied.
+
+**API keys.** The cloud reports `expires_at`/`not_before` and no status, so
+`models.api_key_status` derives `active`/`pending`/`expired` exactly as the cloud
+UI does (expiry wins over not-yet-valid). Never filter or colour keys from
+anything else, or the CLI and the UI will disagree about what is expired.
+`oh auth refresh` records the new key's id on the host entry (`key_id`) because
+an expired token can no longer answer `/api/keys/current` — that id is how a
+later refresh identifies the dead key it replaced. It deletes that key only
+once it has actually expired: a still-valid key may be in use on another machine
+or in CI, so it is reported and left alone. Keys created outside `oh` have no
+host entry pointing at them, so `oh key list --status expired --ids` remains the
+way to clean those up.
 
 **One status column.** `conv list` shows a single STATUS word per conversation,
 from `Conversation.display_status()`: `archived` (the tag, or a MISSING sandbox),

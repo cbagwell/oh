@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import httpx
 import pytest
 
@@ -1111,3 +1113,29 @@ def test_an_empty_body_is_not_checked_for_json():
         response = send(client, "POST", "http://fake/api/x", path="/api/x", reach="http://fake")
 
     assert response.status_code == 204
+
+
+def test_api_key_status_matches_the_cloud_ui():
+    from oh.models import api_key_status
+
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    assert api_key_status({"expires_at": "2026-12-24T03:40:49Z"}, now) == "expired"
+    assert api_key_status({"expires_at": "2026-12-31T22:28:25Z"}, now) == "active"
+    assert api_key_status({"not_before": "2027-01-01T00:00:00Z"}, now) == "pending"
+    assert api_key_status({}, now) == "active"
+
+
+def test_api_key_status_lets_expiry_beat_not_before():
+    """The UI checks expiry first, so a key that is both reads as expired."""
+    from oh.models import api_key_status
+
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    record = {"expires_at": "2026-12-24T03:00:00Z", "not_before": "2027-01-01T00:00:00Z"}
+    assert api_key_status(record, now) == "expired"
+
+
+def test_api_key_status_treats_a_naive_timestamp_as_utc():
+    from oh.models import api_key_status
+
+    now = datetime(2026, 12, 24, tzinfo=timezone.utc)
+    assert api_key_status({"expires_at": "2020-01-01T00:00:00"}, now) == "expired"

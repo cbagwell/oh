@@ -213,6 +213,28 @@ def is_automation_conversation(conversation: Conversation) -> bool:
     return any(tags.get(key) for key in AUTOMATION_TAG_KEYS)
 
 
+# The states the cloud UI gives an API key, in its precedence order.
+API_KEY_STATUSES = ("active", "pending", "expired")
+
+
+def api_key_status(record: dict, now: datetime | None = None) -> str:
+    """An API key's state, derived exactly as the cloud UI derives it.
+
+    The server reports `expires_at`/`not_before` and no status, so this is the
+    one place both `oh key list` and `oh auth refresh` decide what "expired"
+    means. Precedence is the UI's (`api-keys-manager.tsx`): a key that is both
+    past its expiry and not yet valid reads as expired.
+    """
+    now = now or datetime.now(timezone.utc)
+    expires_at = parse_timestamp(record.get("expires_at"))
+    if expires_at and expires_at < now:
+        return "expired"
+    not_before = parse_timestamp(record.get("not_before"))
+    if not_before and not_before > now:
+        return "pending"
+    return "active"
+
+
 @dataclass
 class MessageMatches:
     """Result of a message-text search inside one conversation."""
