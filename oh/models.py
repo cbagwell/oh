@@ -112,6 +112,8 @@ class Conversation:
     ui_url: str | None = None
     agent_server_url: str | None = None
     trigger: str | None = None
+    parent_id: str | None = None
+    child_ids: list[str] = field(default_factory=list)
     tags: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict)
 
@@ -130,6 +132,8 @@ class Conversation:
             "updated_at": self.updated_at,
             "ui_url": self.ui_url,
             "trigger": self.trigger,
+            "parent_conversation_id": self.parent_id,
+            "sub_conversation_ids": self.child_ids,
             "tags": self.tags,
         }
 
@@ -170,6 +174,14 @@ class Filters:
     automations: bool | None = None
     # None: every partition. True: archived only. False: active only.
     archived: bool | None = None
+    # None: no filter. True: only sub-conversations. False: only roots.
+    children: bool | None = None
+    # Only the direct children of this conversation id.
+    parent_id: str | None = None
+    # Not a filter: ask the plane to put sub-conversations in the result set at
+    # all. The cloud app server omits them by default; the agent server always
+    # includes them, so this is a no-op there.
+    with_children: bool | None = None
 
     @property
     def empty(self) -> bool:
@@ -178,7 +190,16 @@ class Filters:
     def active_fields(self) -> set[str]:
         """Names of the filters that are set, for the per-plane server/client split."""
         active = set()
-        for name in ("status", "repo", "workspace", "title_contains", "tags", "since", "until"):
+        for name in (
+            "status",
+            "repo",
+            "workspace",
+            "title_contains",
+            "tags",
+            "since",
+            "until",
+            "parent_id",
+        ):
             if getattr(self, name):
                 active.add(name)
         if self.has_tags:
@@ -189,6 +210,8 @@ class Filters:
             active.add("automations")
         if self.archived is not None:
             active.add("archived")
+        if self.children is not None:
+            active.add("children")
         return active
 
 
@@ -263,6 +286,63 @@ def parse_timestamp(value: str | None) -> datetime | None:
 def _newest_first(conversation: Conversation) -> datetime:
     """Sort key for merged partitions; undated conversations go last."""
     return parse_timestamp(conversation.updated_at) or datetime.min.replace(tzinfo=timezone.utc)
+
+
+@dataclass(frozen=True)
+class TreeRow:
+    """One row of a parent/child tree: what to print and how to indent it."""
+
+    conversation: Conversation
+    #: Box-drawing indent ("   ├─ "), empty for a top-level row.
+    prefix: str
+    #: Children nested directly under this row (0 for a leaf).
+    child_count: int
+
+
+def nest_conversations(items: list[Conversation]) -> list[TreeRow]:
+    """Order `items` as the parent/child tree the cloud UI shows.
+
+    The caller's order is the sort order, and nesting does not change it: a
+    parent keeps the position its own timestamp earned (a busy child does not
+    pull it up) and siblings stay ordered among themselves. This mirrors
+    `nestSubConversations` in the UI, so both agree about where a row belongs.
+
+    A conversation whose parent is not in `items` stays at the top level rather
+    than disappearing, which is what the UI does when a parent falls outside the
+    loaded page. Cycles cannot happen (the server creates parents first) but a
+    malformed one degrades to a flat list instead of recursing forever.
+    """
+    by_id = {item.id: item for item in items}
+    children: dict[str, list[Conversation]] = {}
+    roots: list[Conversation] = []
+    for item in items:
+        parent = item.parent_id
+        if parent and parent != item.id and parent in by_id:
+            children.setdefault(parent, []).append(item)
+        else:
+            roots.append(item)
+
+    if not roots and items:
+        return [TreeRow(item, "", 0) for item in items]
+
+    rows: list[TreeRow] = []
+
+    def walk(
+        item: Conversation, indent: str, last: bool, is_root: bool, seen: frozenset[str]
+    ) -> None:
+        if is_root:
+            prefix, child_indent = "", ""
+        else:
+            prefix = indent + ("└─ " if last else "├─ ")
+            child_indent = indent + ("   " if last else "│  ")
+        kids = [kid for kid in children.get(item.id, []) if kid.id not in seen]
+        rows.append(TreeRow(item, prefix, len(kids)))
+        for index, kid in enumerate(kids):
+            walk(kid, child_indent, index == len(kids) - 1, False, seen | {kid.id})
+
+    for root in roots:
+        walk(root, "", True, True, frozenset({root.id}))
+    return rows
 
 
 def event_text(event: dict) -> str:

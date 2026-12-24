@@ -58,6 +58,9 @@ oh conv list --status running
 oh conv list --title-contains pagination --tag team=platform --since 7d
 oh conv list --workspace ~/workspace/project   # local: conversations in that directory
 oh conv list --status finished --ids   # ids only, one per line: feed a loop
+oh conv list --tree              # nest sub-conversations under the parent that launched them
+oh conv list --parent 68c7d7ad   # just the conversations that one launched
+oh conv list --roots             # only conversations nobody launched
 oh conv find "squash all commits"   # which conversation was that?
 oh conv show 68c7d7ad            # short ids expand like git SHAs (and a trailing … is fine)
 oh conv logs 68c7d7ad --json     # raw events for scripts

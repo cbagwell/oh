@@ -106,6 +106,57 @@ wins over the global one, then `OH_HOST`, then the configured current host.
 there, never with a per-command `try`/`except`. A failing command still prints
 its `--json` payload before the error line, so scripts get structure either way.
 
+**Parent/child conversations.** A conversation launched by another one names
+it in `parent_conversation_id`, and both planes report it on every row, so
+`oh` carries it as `Conversation.parent_id` and `--json` prints it as
+`parent_conversation_id`/`sub_conversation_ids`. `conv list --tree` nests with
+`models.nest_conversations`, which mirrors `nestSubConversations` in the UI:
+sort the flat list first, *then* nest, so a parent keeps the position its own
+`updated_at` earned (a busy child does not pull it up) and siblings stay in the
+same order. Do not "promote" a parent to its subtree's newest activity — the UI
+does not, and a row that moves for reasons the user cannot see is worse than one
+that stays put. A conversation whose parent is not in the result set stays at
+the top level rather than disappearing; the UI does the same when a parent falls
+outside the loaded page. `--roots` is a different question: it filters on the
+field (`parent_id` is empty), so it stays stable under pagination and does *not*
+include those orphans.
+
+**Sub-conversations in a search.** The cloud app server excludes them unless the
+request passes `include_sub_conversations=true` (`Filters.with_children` does
+that), and its `/count` endpoint has no such parameter, so a count is honest only
+where `Target.COUNTS_SUB_CONVERSATIONS` is true (`conv list` and `conv find` drop
+the total otherwise). Two related traps: a cloud *search* row always carries an
+empty `sub_conversation_ids` (only `get`/`batch_get` fill it), so nesting must
+work from `parent_conversation_id` alone — which is why `--tree` counts the
+children it actually rendered, like the UI does. That count is window-scoped, so
+`conv list` also says how many of a parent's children fell outside the window;
+it can only do that where the plane reports child ids on the row (the agent
+server does, a cloud search row does not), and stays quiet rather than guessing.
+Id resolution passes `with_children=True` on purpose, so a child's short id
+resolves on a plane that hides children from a plain search.
+
+**A cloud child link is only as good as its creator.** Cloud has two stores: the
+app server's SQL row (what `conv list`, the UI and `oh` read) and the agent
+server's catalog inside the sandbox. `POST
+/api/v1/webhooks/conversations/{id}/children` (sandbox session key) writes both:
+it starts an app conversation with `parent_conversation_id` and inherits the
+parent's `sandbox_id`. The SDK tool's *default* launcher is `POST
+{agent-server}/api/conversations/{id}/children` inside the sandbox, which writes
+only the sandbox-local catalog, so that child is a root everywhere else forever.
+Never "fix" a missing link by reaching into a sandbox: that needs a running
+sandbox per conversation. `ChildConversationLauncher` takes a `launch_url` for
+exactly this ("a hosting backend can point it at its own launcher"), and the SDK
+now reads `OH_CHILD_CONVERSATION_LAUNCH_URL` (a `{conversation_id}` template) in
+`default_launch_url`, so the repair is one deployment env var.
+
+Verified against the live cloud host: a child created through the webhooks route
+nests under its parent in `conv list --tree`, appears in `conv show` and
+`--parent`, and is reachable by `conv find`; one created through the sandbox
+route is a root in all four. Do not probe a route with an unauthenticated
+request: `/api/v1/conversations/{id}/children` answers `401` from a broader
+mount but `405` with a valid key, which is how that wrong path was mistaken for
+the real one.
+
 **Destructive commands.** `conv delete`, `sandbox delete`, `secret unset` and
 `key delete` take `--yes`, confirm on a tty, and raise `UsageError` (exit 2)
 *before* any request when stdin is not a tty. New destructive commands follow
