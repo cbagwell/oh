@@ -78,6 +78,9 @@ Data, in `oh/`:
 - `base.py` — the abstract `Target`: resolve, list, scan, lifecycle
 - `cloud.py`, `local.py` — the two planes
 - `sandbox.py` — the agent server *inside* a sandbox
+- `subagents.py` — a `task` sub-agent's own timeline, read from the conversation's
+  `subagents/` archive (the events API has no route for it); display-only, never
+  written to disk, and `--json` carries raw tool output
 - `config.py`, `auth.py`, `resolve.py`, `errors.py` — config, credentials, host
   resolution, exception types
 - `ui.py`, `render.py` — tables, colours, chat rendering

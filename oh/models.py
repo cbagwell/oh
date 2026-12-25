@@ -377,6 +377,11 @@ def event_summary(event: dict) -> str:
         return ""
     if kind == "ActionEvent":
         action = event.get("action") or {}
+        if event.get("tool_name") == "task":
+            agent = str(action.get("subagent_type") or "").strip()
+            prompt = " ".join(str(action.get("prompt") or "").split())
+            label = f"task {agent}" if agent else "task"
+            return f"{label}: {prompt}"[:120] if prompt else label
         parts = [action[key] for key in ("command", "path") if action.get(key)]
         detail = " ".join(str(part) for part in parts)
         return f"{event.get('tool_name', '')} {detail}".strip()[:120]

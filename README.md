@@ -68,6 +68,11 @@ oh conv logs 68c7d7ad --tool terminal -xx   # the shell session, every line of o
 oh conv logs 68c7d7ad --kind ActionEvent,ObservationEvent -x   # just the steps, no chatter
 oh conv logs 68c7d7ad --source agent --kind MessageEvent -x   # just what the model said and did
 oh conv logs 68c7d7ad -f         # keep the view, print new steps as they arrive (full output)
+oh conv subagents 68c7d7ad       # sub-agents the agent delegated to, with their ids
+oh conv logs 68c7d7ad/3f2a       # one sub-agent's own timeline
+oh conv logs 68c7d7ad --sub-agents          # fold each sub-agent into one line at its step
+oh conv logs 68c7d7ad --sub-agents -x       # ... and open them in place
+oh conv logs 68c7d7ad --sub-agents=merge    # interleave their steps (approximate order)
 oh conv new -t "add pagination to /users" --repo acme/api --branch main
 oh conv send 68c7d7ad -t "also update the tests"   # starts a stopped sandbox first, like the UI
 oh conv pause 68c7d7ad           # after the current step, on either plane (the sandbox keeps running)

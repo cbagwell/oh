@@ -7,8 +7,15 @@ import io
 import httpx
 
 from .config import normalize_url
+from .errors import TargetError
 from .models import LifecycleOutcome
 from .transport import send, stream
+
+#: What `/api/file/archive` may answer with. `octet-stream` covers proxies that
+#: relabel the body; anything else is not the archive we asked for.
+ARCHIVE_CONTENT_TYPES = frozenset(
+    {"application/gzip", "application/x-gzip", "application/octet-stream"}
+)
 
 
 class Sandbox:
@@ -104,6 +111,15 @@ class Sandbox:
     def read_file(self, path: str) -> bytes:
         return b"".join(self.iter_file(path))
 
+    def info(self, conversation_id: str) -> dict:
+        """The conversation record, as the sandbox's agent server reports it.
+
+        Carries `persistence_dir`, which is where the conversation's store — and its
+        `subagents/` tree — lives. The cloud app server does not report it, so this is
+        the one lookup that answers on both planes.
+        """
+        return self._request("GET", f"/api/conversations/{conversation_id}").json()
+
     def _headers(self) -> dict[str, str]:
         return {"X-Session-API-Key": self.key} if self.key else {}
 
@@ -120,6 +136,35 @@ class Sandbox:
             timeout_hint=f" after {self.default_timeout:g}s",
             reach=f"sandbox at {self.base}",
         ) as response:
+            yield from response.iter_bytes(chunk_size)
+
+    def iter_archive(self, path: str, archive_format: str = "tar.gz", chunk_size: int = 1 << 20):
+        """Yield a sandbox directory archive in chunks.
+
+        `/api/file/archive` answers `application/gzip`, so it cannot go through
+        `_request` (which insists on JSON); `stream` is the same path `iter_file`
+        takes. A missing directory is a 404, which `stream` raises as `NotFound`, and
+        a 2xx that is not an archive (a captive portal, a proxy error page) is refused
+        the way `_require_json` refuses a non-JSON answer, so the caller never parses
+        an HTML body as a tarball.
+        """
+        with stream(
+            self.client,
+            "GET",
+            f"{self.base}/api/file/archive",
+            params={"path": path, "format": archive_format},
+            headers=self._headers(),
+            timeout=self.default_timeout,
+            path="/api/file/archive",
+            timeout_hint=f" after {self.default_timeout:g}s",
+            reach=f"sandbox at {self.base}",
+        ) as response:
+            content_type = response.headers.get("content-type", "").split(";")[0].strip()
+            if content_type and content_type not in ARCHIVE_CONTENT_TYPES:
+                raise TargetError(
+                    f"/api/file/archive answered HTTP {response.status_code} with "
+                    f"{content_type}, not an archive"
+                )
             yield from response.iter_bytes(chunk_size)
 
     def upload_file(self, path: str, fileobj) -> None:

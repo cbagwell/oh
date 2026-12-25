@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json as jsonlib
 import time
+from datetime import datetime, timezone
 
 import click
 from rich.text import Text
 
-from .. import render, targets, ui
+from .. import render, subagents, targets, ui
 from .common import (
     UsageError,
     check_plane_filters,
@@ -21,6 +22,7 @@ from .common import (
     truncate,
 )
 from .conv import _archived_label, _archived_partition, _snippet, conv
+from .workspace import _sandbox_for
 
 
 @conv.command("list")
@@ -583,18 +585,22 @@ def _collect_events(
     source: str | None,
     tools: set[str],
     sort_order: str,
-) -> tuple[list[dict], int, bool, set[str]]:
+) -> tuple[list[dict], int, bool, set[str], int, bool]:
     """Page until `limit` matching events are found or `scan` events are examined.
 
     `--kind` and `--source` go to the server where it honours them; the match
     test is applied client-side regardless, because the cloud API silently
-    ignores filters it does not know.
+    ignores filters it does not know. The last two elements are the number of
+    `task` delegations seen and whether the walk reached the end of the stream:
+    `False` means the counts are lower bounds, because `--limit` or `--scan` cut
+    the window short.
     """
     # The events API takes one kind; a list has to be filtered client-side.
     push_kind = next(iter(kinds)) if len(kinds) == 1 else None
     budget = scan or limit * 10
     matches: list[dict] = []
     seen_tools: set[str] = set()
+    delegations = 0
     scanned = 0
     page_id = None
     exhausted = False
@@ -617,6 +623,8 @@ def _collect_events(
             scanned += 1
             if event.get("tool_name"):
                 seen_tools.add(event["tool_name"])
+            if event.get("kind") == "ActionEvent" and event.get("tool_name") == "task":
+                delegations += 1
             if _event_matches(event, tools, source, kinds):
                 matches.append(event)
                 if len(matches) >= limit:
@@ -624,7 +632,14 @@ def _collect_events(
         if not page_id:
             exhausted = True
             break
-    return matches, scanned, not exhausted and len(matches) < limit, seen_tools
+    return (
+        matches,
+        scanned,
+        not exhausted and len(matches) < limit,
+        seen_tools,
+        delegations,
+        exhausted,
+    )
 
 
 def _print_events(events: list[dict], *, as_json: bool, skip_deltas: bool) -> None:
@@ -671,6 +686,286 @@ def _explain_empty(
         return
     if truncated:
         ui.hint(f"examined {scanned} event(s) and stopped; raise --scan or narrow the filters")
+
+
+def _subagent_pairs(
+    target: targets.Target, conversation_id: str, *, start: bool
+) -> tuple[list[subagents.SubAgent], list[tuple[dict, subagents.SubAgent]]]:
+    """The conversation's sub-agents and the delegations that started them.
+
+    One archive read of `<conversation_dir>/subagents`, then one walk of the
+    parent's `task` actions to label them. Empty when the agent delegated nothing.
+    """
+    with _sandbox_for(target, conversation_id, start) as sandbox:
+        directory = subagents.conversation_dir(sandbox, conversation_id)
+        subs = subagents.of(sandbox, directory)
+    if not subs:
+        return [], []
+    actions = subagents.delegations(target, conversation_id)
+    return subs, subagents.pair(subs, actions)
+
+
+def _blocks(
+    pairs: list[tuple[dict, subagents.SubAgent]],
+    conversation_id: str,
+    *,
+    tools: set[str],
+    source: str | None,
+    kinds: set[str],
+) -> dict[str, render.Block]:
+    """Key each sub-agent timeline by the `task` action it belongs to.
+
+    The user's filters apply inside a block as they do everywhere else: a block with
+    no matching event is left out, and a filtered block keeps the true total so the
+    collapsed line still says how much the sub-agent did.
+    """
+    blocks: dict[str, render.Block] = {}
+    for action, sub in pairs:
+        action_id = str(action.get("id") or "")
+        if not action_id:
+            continue
+        matched = [event for event in sub.events if _event_matches(event, tools, source, kinds)]
+        if not matched:
+            continue
+        blocks[action_id] = render.Block(
+            label=sub.label,
+            events=matched,
+            address=sub.address(conversation_id),
+            total=sub.count,
+        )
+    return blocks
+
+
+def _with_sources(
+    events: list[dict],
+    pairs: list[tuple[dict, subagents.SubAgent]],
+    *,
+    tools: set[str],
+    source: str | None,
+    kinds: set[str],
+) -> list[dict]:
+    """Parent events with each sub-agent's events after its delegation, tagged.
+
+    Additive by design: the list shape does not change, each injected event just
+    gains `_source`, so a consumer that ignores unknown keys keeps working. Child
+    events go through the same match test as the parent's, so `--tool` and `--kind`
+    mean the same thing here as in `--sub-agents=merge`.
+    """
+    by_action = {str(action.get("id")): sub for action, sub in pairs}
+    out: list[dict] = []
+    placed: set[str] = set()
+    for event in events:
+        out.append(event)
+        sub = None
+        if event.get("kind") == "ObservationEvent" and event.get("tool_name") == "task":
+            sub = by_action.get(str(event.get("action_id")))
+        elif event.get("kind") == "ActionEvent" and event.get("tool_name") == "task":
+            sub = by_action.get(str(event.get("id")))
+        if sub is None or sub.id in placed:
+            continue
+        placed.add(sub.id)
+        tag = {"conversation_id": sub.id, "subagent": sub.label}
+        out.extend(
+            {**child, "_source": tag}
+            for child in sub.events
+            if _event_matches(child, tools, source, kinds)
+        )
+    # A filter can hide the delegation itself; the children it matched still belong
+    # in the answer, so they go after the parent's events rather than nowhere.
+    for _action, sub in pairs:
+        if sub.id in placed:
+            continue
+        placed.add(sub.id)
+        tag = {"conversation_id": sub.id, "subagent": sub.label}
+        out.extend(
+            {**child, "_source": tag}
+            for child in sub.events
+            if _event_matches(child, tools, source, kinds)
+        )
+    return out
+
+
+def _print_merged(
+    events: list[dict],
+    pairs: list[tuple[dict, subagents.SubAgent]],
+    *,
+    tools: set[str],
+    source: str | None,
+    kinds: set[str],
+) -> None:
+    """Interleave parent and sub-agent events on one clock.
+
+    The two stores disagree about what a timestamp means — the events API serves
+    server-local wall clock labelled `+00:00`, the archive is UTC — so each
+    sub-agent block is shifted onto the parent's clock by the gap between its
+    delegation and its first event. Ordering is therefore approximate, and the
+    timestamps printed for sub-agent lines are the shifted ones.
+    """
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    entries: list[tuple[datetime, int, str, dict]] = []
+    for event in events:
+        if _event_matches(event, tools, source, kinds):
+            stamp = targets.parse_timestamp(str(event.get("timestamp") or "")) or epoch
+            entries.append((stamp, 0, "", event))
+    unanchored = 0
+    for action, sub in pairs:
+        if not sub.events:
+            continue
+        anchor = targets.parse_timestamp(str(action.get("timestamp") or "")) if action else None
+        start = targets.parse_timestamp(sub.first)
+        if anchor is None or start is None:
+            # No delegation to shift this block onto the parent's clock: placing it at
+            # the epoch would put it before the conversation started.
+            unanchored += 1
+            continue
+        offset = anchor - start
+        for child in sub.events:
+            if not _event_matches(child, tools, source, kinds):
+                continue
+            stamp = (targets.parse_timestamp(str(child.get("timestamp") or "")) or epoch) + offset
+            entries.append((stamp, 1, sub.label, child))
+    entries.sort(key=lambda entry: (entry[0], entry[1]))
+    for stamp, _, label, event in entries:
+        prefix = f"[{label}] " if label else ""
+        kind = ui.escape(prefix + (event.get("kind") or "?"))
+        line = f"[dim]{stamp.strftime('%H:%M:%S')}[/]  {kind:<30}"
+        summary = ui.escape(targets.event_summary(event))
+        ui.console.print(f"{line} {summary}", markup=True, soft_wrap=True)
+    if any(label for _, _, label, _ in entries):
+        ui.note("sub-agent lines are ordered approximately; see `oh conv logs <conv>/<sub>`")
+    if unanchored:
+        plural = "" if unanchored == 1 else "s"
+        ui.note(
+            f"{unanchored} sub-agent timeline{plural} had no parent step to anchor to and "
+            "was left out; read one with `oh conv logs <conv>/<sub>`"
+        )
+
+
+def _log_subagent(
+    target: targets.Target,
+    conversation_id: str,
+    selector: str,
+    *,
+    start: bool,
+    limit: int,
+    kinds: set[str],
+    tools: set[str],
+    source: str | None,
+    raw: bool,
+    expand: int,
+    preview_lines: int,
+    from_start: bool,
+    as_json: bool,
+) -> None:
+    """One sub-agent's own timeline, rendered like any other conversation."""
+    full_id = len(selector) >= subagents.FULL_ID_LENGTH and all(
+        char in "0123456789abcdef" for char in selector.lower()
+    )
+    with _sandbox_for(target, conversation_id, start) as sandbox:
+        directory = subagents.conversation_dir(sandbox, conversation_id)
+        subs = (
+            subagents.one(sandbox, directory, selector)
+            if full_id
+            else subagents.of(sandbox, directory)
+        )
+    actions = subagents.delegations(target, conversation_id)
+    if full_id:
+        sub = subs[0]
+        subagents.name_subagents([sub], actions, fallback=False)
+    else:
+        # Label first: a name selector has nothing to match before this.
+        subagents.name_subagents(subs, actions)
+        sub = subagents.select(selector, subs)
+
+    matched = [event for event in sub.events if _event_matches(event, tools, source, kinds)]
+    ordered = matched[:limit] if from_start else matched[-limit:]
+    if as_json:
+        click.echo(jsonlib.dumps(ordered, indent=2))
+        return
+    if not raw:
+        ui.console.print(
+            f"[dim]{ui.escape(sub.label)} sub-agent of {ui.escape(conversation_id[:8])}"
+            f"  ·  {sub.count} events  ·  {sub.first[11:19]}–{sub.last[11:19]}[/]"
+        )
+    if raw:
+        _print_events(ordered, as_json=as_json, skip_deltas=not kinds)
+    else:
+        render.render(ordered, ui.console, expand=expand > 0, preview_lines=preview_lines)
+    if not ordered:
+        _explain_empty(
+            ordered,
+            kinds=kinds,
+            source=source,
+            tools=tools,
+            seen_tools={
+                str(event.get("tool_name")) for event in sub.events if event.get("tool_name")
+            },
+            truncated=False,
+            scanned=sub.count,
+        )
+
+
+@conv.command("subagents")
+@click.argument("conversation", required=True)
+@click.option("--host", "host_arg", help="Host name or URL.")
+@click.option(
+    "--start",
+    is_flag=True,
+    help="Start a stopped sandbox first (cloud; blocking). A no-op where there is none.",
+)
+@click.pass_context
+@handles_errors
+def conv_subagents(
+    ctx: click.Context,
+    conversation: str,
+    host_arg: str | None,
+    start: bool,
+) -> None:
+    """List the sub-agents a conversation delegated to.
+
+    A `task` sub-agent runs in its own private context, so its steps never appear
+    in the parent's event stream. They are read from the conversation's own
+    `subagents/` archive on the agent server — nothing is written to disk — and
+    `--json` therefore carries raw tool output: treat a saved copy like the
+    conversation itself.
+    """
+    as_json = ctx.obj["json"]
+    resolved = load_resolved(host_arg)
+    with targets.target_for(resolved.host) as target:
+        conversation_id = target.resolve_id(conversation)
+        subs, _pairs = _subagent_pairs(target, conversation_id, start=start)
+
+    if as_json:
+        click.echo(
+            jsonlib.dumps(
+                [
+                    {
+                        "address": sub.address(conversation_id),
+                        "conversation_id": sub.id,
+                        "subagent": sub.name,
+                        "events": sub.count,
+                        "started_at": sub.first,
+                        "ended_at": sub.last,
+                        "raw_bytes": sub.raw_bytes,
+                    }
+                    for sub in subs
+                ],
+                indent=2,
+            )
+        )
+        return
+    if not subs:
+        ui.warn("no sub-agents in this conversation")
+        return
+    for index, sub in enumerate(subs, 1):
+        header = Text()
+        header.append(f"{index:>2}", style="dim")
+        header.append(f"  {sub.address(conversation_id)}", style=f"bold {ui.ID_STYLE}")
+        header.append(f"  {sub.label:<15}", style="")
+        header.append(f"  {sub.count:>4} events", style="dim")
+        header.append(f"  {sub.first[11:19]}–{sub.last[11:19]}", style=ui.META_STYLE)
+        ui.console.print(header)
+    ui.hint(f"oh conv logs {conversation_id[:8]}/<id> to read one")
 
 
 @conv.command("logs")
@@ -721,6 +1016,25 @@ def _explain_empty(
     is_flag=True,
     help="Keep printing new events in the same view (full output unless -x).",
 )
+@click.option(
+    "--sub-agents",
+    "sub_agents",
+    is_flag=False,
+    flag_value="blocks",
+    default=None,
+    type=click.Choice(["blocks", "merge"]),
+    help=(
+        "Fold each task sub-agent into the view: one collapsed line per delegation, "
+        "or 'merge' to interleave their steps. Read from the conversation's "
+        "subagents/ archive, in memory; the output (and --json) carries raw tool "
+        "output, so treat a saved copy like the conversation itself."
+    ),
+)
+@click.option(
+    "--start",
+    is_flag=True,
+    help="Start a stopped sandbox first (cloud; blocking). A no-op where there is none.",
+)
 @click.pass_context
 @handles_errors
 def conv_logs(
@@ -736,6 +1050,8 @@ def conv_logs(
     expand: int,
     from_start: bool,
     follow: bool,
+    sub_agents: str | None,
+    start: bool,
 ) -> None:
     """Show a conversation: messages as chat, tool steps collapsed.
 
@@ -745,10 +1061,25 @@ def conv_logs(
     `-xx` with all of it; `--json` prints the events themselves. `-f` keeps the
     view and prints new steps as they arrive, at `-xx` unless `-x` says
     otherwise.
+
+    `CONVERSATION/<sub-agent>` reads one sub-agent's own timeline instead — the
+    ids come from `oh conv subagents`.
     """
     as_json = ctx.obj["json"]
     tools = _name_set(tool_filters)
     kinds = _name_set(kind_filters)
+    conversation_part, selector = subagents.split_address(conversation)
+    if selector and follow:
+        raise UsageError("a sub-agent timeline has no live stream; drop -f")
+    if selector and sub_agents:
+        raise UsageError("--sub-agents folds sub-agents into a parent view; drop it to read one")
+    if follow and sub_agents:
+        raise UsageError("-f watches live events; sub-agents are read as a snapshot")
+    if raw and sub_agents == "merge":
+        raise UsageError(
+            "--raw already prints one line per event; drop it to interleave the "
+            "sub-agent steps, or drop =merge to keep the raw list"
+        )
     if follow and not expand:
         # Following is for watching work happen; a 6-line preview hides it.
         expand = 2
@@ -757,8 +1088,30 @@ def conv_logs(
     order = "TIMESTAMP" if from_start else "TIMESTAMP_DESC"
     resolved = load_resolved(host_arg)
     with targets.target_for(resolved.host) as target:
-        conversation_id = target.resolve_id(conversation)
-        matches, scanned, truncated, seen_tools = _collect_events(
+        conversation_id = target.resolve_id(conversation_part)
+        if selector:
+            _log_subagent(
+                target,
+                conversation_id,
+                selector,
+                start=start,
+                limit=limit,
+                kinds=kinds,
+                tools=tools,
+                source=source_filter,
+                raw=raw,
+                expand=expand,
+                preview_lines=preview_lines,
+                from_start=from_start,
+                as_json=as_json,
+            )
+            return
+        pairs: list[tuple[dict, subagents.SubAgent]] = []
+        if sub_agents:
+            _subs, pairs = _subagent_pairs(target, conversation_id, start=start)
+            if not pairs:
+                ui.warn("no sub-agents in this conversation")
+        matches, scanned, truncated, seen_tools, delegations, complete = _collect_events(
             target,
             conversation_id,
             limit=limit,
@@ -769,11 +1122,22 @@ def conv_logs(
             sort_order=order,
         )
 
-    if as_json and not follow:
+    ordered = matches if from_start else list(reversed(matches))
+
+    if pairs and (as_json or raw):
+        injected = _with_sources(ordered, pairs, tools=tools, source=source_filter, kinds=kinds)
+        if as_json:
+            click.echo(jsonlib.dumps(injected, indent=2))
+        else:
+            _print_events(injected, as_json=False, skip_deltas=not kinds)
+        return
+    if as_json:
         click.echo(jsonlib.dumps(matches, indent=2))
         return
 
-    ordered = matches if from_start else list(reversed(matches))
+    if pairs and sub_agents == "merge":
+        _print_merged(ordered, pairs, tools=tools, source=source_filter, kinds=kinds)
+        return
 
     if raw:
         _print_events(ordered, as_json=as_json, skip_deltas=not kinds)
@@ -783,6 +1147,11 @@ def conv_logs(
             ui.console,
             expand=expand > 0,
             preview_lines=preview_lines,
+            blocks=(
+                _blocks(pairs, conversation_id, tools=tools, source=source_filter, kinds=kinds)
+                if pairs
+                else None
+            ),
         )
 
     if not as_json:
@@ -795,6 +1164,11 @@ def conv_logs(
             truncated=truncated,
             scanned=scanned,
         )
+        if delegations and not sub_agents:
+            # A cut window (--limit/--scan) only saw part of the stream, so the count
+            # is a lower bound and says so.
+            count = f"{delegations}{'' if complete else '+'}"
+            ui.hint(f"{count} sub-agent delegation(s) — oh conv subagents {conversation_id[:8]}")
 
     if not follow:
         return
