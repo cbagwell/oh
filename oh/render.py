@@ -39,6 +39,9 @@ STEP_LABELS = {
 
 FILE_VIEW_COMMANDS = {"view", "read"}
 
+#: How much of a delegation prompt a one-line label keeps.
+TASK_PROMPT_CHARS = 60
+
 
 def blocks_text(content) -> str:
     """Join the text blocks of a message/observation content list."""
@@ -104,6 +107,14 @@ def action_label(action: dict | None, tool_name: str | None = None) -> str:
     if kind == "InvokeSkillAction":
         return f"Invoked skill `{action.get('name') or tool_name}`"
     if kind == "TaskAction" or tool_name == "task":
+        agent = str(action.get("subagent_type") or "").strip()
+        prompt = " ".join(str(action.get("prompt") or "").split())
+        if len(prompt) > TASK_PROMPT_CHARS:
+            prompt = prompt[: TASK_PROMPT_CHARS - 1] + "…"
+        if agent and prompt:
+            return f"Ran a sub-agent `{agent}`: {prompt}"
+        if agent:
+            return f"Ran a sub-agent `{agent}`"
         return "Ran a sub-agent"
     if tool_name == "task_tracker":
         return "Updated the plan"
@@ -150,12 +161,36 @@ def group_summary(counts: dict[str, int], thoughts: int = 0) -> str:
 
 
 @dataclass
+class Block:
+    """A sub-agent timeline folded into one parent step.
+
+    `events` are that sub-agent's own events, rendered only when the view is
+    expanded; `address` is what the user pastes into `oh conv logs` to see it alone;
+    `total` is the sub-agent's full event count when `events` is a filtered subset.
+    """
+
+    label: str
+    events: list[dict] = field(default_factory=list)
+    address: str = ""
+    total: int | None = None
+
+    @property
+    def summary(self) -> str:
+        """A count only: the child's clock is not the parent's (see `_print_merged`)."""
+        shown = len(self.events)
+        if self.total is not None and self.total != shown:
+            return f"{shown} of {self.total} events"
+        return f"{shown} event{'' if shown == 1 else 's'}"
+
+
+@dataclass
 class _Step:
     action: dict | None
     tool_name: str | None = None
     action_id: str | None = None
     observation: dict | None = None
     thought: str = ""
+    block: Block | None = None
 
     @property
     def kind(self) -> str:
@@ -169,13 +204,27 @@ class ConversationRenderer:
     console: Console
     expand: bool = False
     preview_lines: int = 6
+    blocks: dict[str, Block] = field(default_factory=dict)
     _steps: list[_Step] = field(default_factory=list)
     _thoughts: int = 0
+    #: A delegation split across two flush groups (an action and its observation
+    #: separated by a message) is attached to both steps; print its block once.
+    _printed_blocks: set[int] = field(default_factory=set)
 
     # -- public ---------------------------------------------------------
     def render(self, events: list[dict]) -> None:
         action_by_id = {
             event.get("id"): event for event in events if event.get("kind") == "ActionEvent"
+        }
+        # A block belongs to the step that completes its delegation: the observation
+        # when this window holds one, otherwise the action. Attaching it to both — as
+        # happened when a message split the two into different step groups — printed it
+        # twice. Look ahead so the owner is the observation, which is also where the
+        # `--json` injection ends up.
+        observed = {
+            str(event.get("action_id"))
+            for event in events
+            if event.get("kind") == "ObservationEvent"
         }
         for event in events:
             kind = event.get("kind")
@@ -185,10 +234,14 @@ class ConversationRenderer:
                 self._flush()
                 self._message(event)
             elif kind == "ActionEvent":
+                action_id = str(event.get("id"))
                 step = _Step(
                     action=event.get("action") or {},
                     tool_name=event.get("tool_name"),
                     action_id=event.get("id"),
+                    # Only when no observation will claim it: a filter can drop the
+                    # observation, and then the action is the only step left.
+                    block=None if action_id in observed else self.blocks.get(action_id),
                 )
                 thought = reasoning_text(event)
                 if thought:
@@ -208,14 +261,17 @@ class ConversationRenderer:
     def _observe(self, event: dict, action_by_id: dict) -> None:
         action_id = event.get("action_id") or event.get("tool_call_id")
         observation = event.get("observation") or {}
+        block = self.blocks.get(str(action_id)) if action_id else None
         if action_id:
             for step in reversed(self._steps):
                 if step.action_id == action_id and step.observation is None:
                     step.observation = observation
+                    step.block = block
                     return
         for step in reversed(self._steps):
             if step.observation is None and step.tool_name == event.get("tool_name"):
                 step.observation = observation
+                step.block = block
                 return
         # Observation with no matching action: show it as its own step.
         action = action_by_id.get(action_id or "")
@@ -224,6 +280,7 @@ class ConversationRenderer:
                 action=(action or {}).get("action"),
                 tool_name=event.get("tool_name"),
                 observation=observation,
+                block=block,
             )
         )
 
@@ -248,8 +305,42 @@ class ConversationRenderer:
                     self._print_step(step, detail=True)
                     if step.thought:
                         self.console.print(Text(step.thought, style="dim italic"))
+        for step in self._steps:
+            if step.block is not None:
+                self._print_block(step.block)
         self._steps = []
         self._thoughts = 0
+
+    def _print_block(self, block: Block) -> None:
+        """One sub-agent: a single line, or its whole timeline when expanded.
+
+        A block prints at most once. `render` already picks a single owner for it
+        (the observation when the window holds one, else the action), and this guard
+        covers the leftovers: a second observation for the same action id, or two
+        actions that share one, must not print the same timeline twice.
+        """
+        if id(block) in self._printed_blocks:
+            return
+        self._printed_blocks.add(id(block))
+        if not self.expand:
+            address = f"  [dim]{ui.escape(block.address)}[/]" if block.address else ""
+            self.console.print(
+                f"  [dim]▸[/] {ui.escape(block.label)}: {ui.escape(block.summary)}{address}"
+            )
+            return
+        self.console.print(Rule(f"{block.label} sub-agent, {block.summary}", style="dim"))
+        # The prompt echo is already on screen as the delegation's label.
+        children = [
+            event
+            for event in block.events
+            if not (
+                event.get("kind") == "MessageEvent"
+                and ((event.get("llm_message") or {}).get("role") == "user")
+            )
+        ]
+        ConversationRenderer(self.console, expand=True, preview_lines=self.preview_lines).render(
+            children
+        )
 
     def _print_step(self, step: _Step, detail: bool) -> None:
         status = observation_status(step.observation)
@@ -323,5 +414,9 @@ def render(
     *,
     expand: bool = False,
     preview_lines: int = 6,
+    blocks: dict[str, Block] | None = None,
 ) -> None:
-    ConversationRenderer(console, expand=expand, preview_lines=preview_lines).render(events)
+    """Render `events`; `blocks` folds sub-agent timelines into their task steps."""
+    ConversationRenderer(
+        console, expand=expand, preview_lines=preview_lines, blocks=blocks or {}
+    ).render(events)

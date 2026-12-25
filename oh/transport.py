@@ -149,6 +149,10 @@ def stream(
                         raise TargetError(f"{method} {path} redirected too many times")
                     current, current_headers = _redirect(response, current, current_headers)
                     continue
+                if response.status_code >= 400:
+                    # The body has not been read yet, and the error path parses it
+                    # for the server's detail; read it before mapping the error.
+                    response.read()
                 _raise_for_error(response, path)
                 yield response
                 return
