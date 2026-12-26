@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .errors import InvalidArgument
+from .usage import Usage, usage_of
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,16 @@ class Conversation:
         if is_archived(self):
             return "archived"
         return self.status or sandbox_label(self.sandbox_status)
+
+    @property
+    def usage(self) -> Usage | None:
+        """What the conversation consumed, from the record already fetched.
+
+        Never a request of its own: `raw` is the payload the list and show calls
+        already returned. None when the record carries no metrics, which an older
+        conversation or an unsynced cloud row legitimately does.
+        """
+        return usage_of(self.raw)
 
 
 # The tags the Agent Canvas UI stamps on conversations, and the ones the SDK's

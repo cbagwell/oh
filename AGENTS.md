@@ -74,6 +74,8 @@ Data, in `oh/`:
 
 - `targets.py` — facade; import the target model from here, not the pieces
 - `models.py` — pure types: `Conversation`, `Filters`, `event_text`, id helpers
+- `usage.py` — tokens, cache, context and (when priced) money, read off a
+  record already fetched; no request of its own, nothing written to disk
 - `transport.py` — HTTP plumbing, request logging, response → error mapping
 - `base.py` — the abstract `Target`: resolve, list, scan, lifecycle
 - `cloud.py`, `local.py` — the two planes
@@ -123,6 +125,168 @@ the top level rather than disappearing; the UI does the same when a parent falls
 outside the loaded page. `--roots` is a different question: it filters on the
 field (`parent_id` is empty), so it stays stable under pagination and does *not*
 include those orphans.
+
+**Usage on the conversation record.** `oh/usage.py` is the only reader. Both
+planes put usage on the record `conv list` and `conv show` already fetch, so
+surfaces read it and **never ask for it**: cloud sends one `MetricsSnapshot`
+under `metrics`, the agent server sends a snapshot per LLM bucket under
+`stats.usage_to_metrics`. `Conversation.usage` parses `raw` and returns None when
+the record carries none (an older conversation, a cloud row the webhook has not
+synced), which is why every surface guards on truthiness — a row of dashes would
+claim the conversation spent nothing. Prefer `stats` when both are present: it is
+the only form that carries the per-bucket split, and summing it is the only way
+to see where the tokens went. A record whose metric fields are all null is None
+too, never a zeroed object a surface would print as `0 tok`.
+
+**What a token total counts.** `Tokens.input_tokens` is the single place that
+decides, and `total`, `cache_hit_rate` and every text figure derive from it, so
+they cannot disagree: `total == input_tokens + completion`, and the underlying
+`in / out` figures add up to the underlying total (the *printed* ones are
+abbreviated independently, so `994K` + `60K` can sit beside `1.05M`). The planes
+differ on where a cached token lives: LiteLLM counts a cached read *inside*
+`prompt_tokens` and reports no write bucket outside it, so `prompt` is already the
+whole input, while an ACP agent books `input_tokens`, `cached_read_tokens` and
+`cached_write_tokens` as three buckets and prices a write as input — so both
+cached buckets are added, or a cache-only turn reports having consumed nothing and
+a priming turn (200 fresh + an 8k written prefix + 100 out) reports 300 instead of
+8,300. The discriminator is `cache_read > prompt or cache_write > prompt`, a
+heuristic on a record that carries no agent kind: an ACP turn whose cached buckets
+are both smaller than its fresh input reads as LiteLLM-shaped and is
+under-reported. `cache_hit_rate` is `cache_read / input_tokens`: a hit is a read,
+so a cache *write* is in the denominator without being a hit and lowers the rate.
+This mirrors `MetricsSnapshot.cache_hit_rate` where the SDK has an opinion; do not
+change one side alone.
+
+**Money is shown only when it is a fact.** A free model and an unpublished price
+are indistinguishable on the record (cost 0 with tokens spent), so `cost` stays
+`None` and text surfaces print nothing rather than `$0.00`; `--json` carries
+`usage.cost: null`. Never print a currency symbol for an unpriced record, and
+never sum across currencies — with more than one entry `accumulated_cost` has no
+unit at all, so the per-currency map is the only readable form. Older records
+written before that map existed read as USD (`MetricsSnapshot` does the same). A
+price too small to render at four decimals prints as a bound (`<$0.0001`) instead
+of rounding to the zero this whole rule exists to avoid, and a record that mixes
+currencies lists each amount (`USD 1.0000 + EUR 2.0000`) rather than showing no
+money at all.
+
+**Delegated usage, and which instant each figure is.** A `task` sub-agent's usage
+lands in the parent's own stats under `task:<Task.id>` — the prefix
+(`usage.SUBAGENT_PREFIX`) is what separates it from the agent's own, the
+condenser's and title generation — and the SDK writes that bucket when the task
+*ends* (`task/manager.py`, the `finally`). `conv subagents` instead reads each
+sub-agent's own `base_state.json` out of the archive it already downloads, which
+is what lets a row carry a number at all. The two are different snapshots, so the
+rule between them is: **`conv show`'s `sub-agents:` line counts settled
+delegations. On a settled conversation it equals the per-row sum; while a
+delegation is running it is a floor, and when it has a figure to show `conv show`
+marks it** (`UNSETTLED_STATUSES`). With nothing settled there is **no row at all,
+by design**: "a delegation is running" is not on the record — a `task` sub-agent
+is not a catalog child, so `sub_conversation_ids` cannot see it, and its bucket
+appears only when the task ends — so the alternative would be telling a running
+conversation that never delegated apart from one mid-delegation, which needs an
+events read the zero-request rule forbids. `conv subagents` reads the archive and
+does list a live delegation, so that is where to look while the first task runs.
+Do not reconcile the two numbers by nudging either: bucket → row mapping needs the
+`task` ObservationEvent's `task_id`, which neither command fetches, and
+ordering-based inference misattributes the moment one task is still running. A
+sub-agent with no readable state shows `-` and the hint says how many had no
+recorded usage, rather than 0; `--json` carries the same per-row number as
+`tokens`, `null` for that case.
+
+**Two token gaps to keep honest.** `reasoning_tokens` is stored by the cloud app
+server but dropped when it rebuilds the snapshot, so it always reads 0 there;
+`oh/usage.py` keeps it out of the *text* surfaces for that reason (a printed
+`reasoning 0` would look measured) and leaves it in `--json`. And there is no
+call count or latency on the wire at all — `Metrics.token_usages` and
+`response_latencies` are dropped by `use_snapshot` — so do not add a CALLS or
+LATENCY column without a server change first.
+
+**Width.** The `conv subagents` row puts tokens before the clock range and drops
+the range below 92 columns (`ui.Col` gating in `conv list` is the same rule). Two
+fields give way, in this order: the time range (below 92) and then the agent name,
+truncated to the remaining budget — rich wraps a `Text`, it never cuts one, so an
+untruncated label would push the row past the edge. The fixed fields alone exceed
+a very narrow terminal; that was true before the column existed.
+
+**Where usage shows up, and what each surface costs.** `conv show` and
+`conv list --json` read the record they already fetch — nothing. `conv list`'s
+TOKENS column is gated at 100 columns (appended after the project column, so it
+never reorders the others) and also rides the row it prints: still nothing. That
+column is not free in *width*, though: below 100 columns the table is
+byte-identical to before it existed, but at 100 and above its 8 columns plus
+padding come out of the flexible TITLE, which truncates ~10 characters earlier
+than it used to. The `conv logs` footer is the one that can cost a request:
+`conv logs` never read the record, so it resolves through
+`Target.resolve_conversation`, which returns the row the prefix scan already
+produced (free for a short id) and falls back to one `get` for an id given in
+full. It also only runs when a human will see it — `_wants_footer` requires a
+terminal, no `--json` and no `-f` — so a redirected run is byte-identical and
+pays nothing. Under `-f` there is deliberately no footer: the numbers are partial
+while the stream runs and it only ends on a signal, so a total there would be a
+lie or a nuisance. A record read that fails (403, 404, 429, 5xx) drops the footer
+with one line on stderr and still prints the log: the view must never be lost to
+a summary line added for it. In the sub-agent view
+(`conv logs <conv>/<sel>`) the footer is **that sub-agent's own** usage, taken
+from the state already in the archive it read — the one place the footer's number
+is not the parent conversation's.
+
+**`conv usage`: the one surface that shows the split.** Bucket keys are the SDK's
+LLM-registry ids, so read them literally: `agent` is the agent's own LLM,
+`task:<id>` a delegated sub-agent (its usage lands here only once the task ends),
+`condenser` the condenser's own spend, `title` title generation,
+`profile:<name>` a switched-in LLM profile, `acp-managed` an ACP agent. Anything
+else is shown verbatim rather than guessed at — a live record already carried a
+`resolution_judge` bucket nobody had documented. A parenthetical is added only
+where it says something the key does not, and truncation shortens the *key* so
+the parenthetical survives: `profile:<very long> (switched-in profile)` keeps its
+hint. Buckets are tier 2, so a cloud record never has them: say `by <cut>
+unavailable (this plane reports one total, not a breakdown)` instead of printing
+an empty table, and keep that distinct from a local record whose buckets are
+missing. Rows default to biggest first because tokens are the measure every model
+has and money is not; `--sort cost` is refused when the conversation is unpriced
+rather than silently ordering by zero. There is no `--since/--until` and no
+per-bucket event count: both would need data the tiers do not carry, so the flags
+are absent rather than approximate.
+
+**`default` means two different things, and the verb keeps them apart.** A
+*bucket* named `default` is the LLM's own default usage id — the agent itself —
+so it prints as `default (agent)`. A *`model_name`* of `default` is the SDK's
+sentinel for a rollup that mixes models; it is not a model, prints as
+`unattributed`, and is the `models` key in `--json`. Never let the bare word
+stand for both in one table.
+
+**`context` is a window, not a peak.** `context_window` on the wire is
+`effective_max_input_tokens` (`llm.py`), the model's capacity — the same number
+for every conversation on that model. The verb prints the run's last turn beside
+it (`26.31K last turn, 3% of a 1.05M window`), because calling the window a peak
+printed a 1.05M "peak" for a run that spent 26K. The window takes the `max()`
+across buckets (a capacity); the turn does not (an event). Which bucket the turn
+comes from, in the order a reader would ask:
+
+1. the first agent bucket (`AGENT_BUCKETS`) that **actually records a turn** —
+   `per_turn_token` non-zero — with `default` before `agent`. Both ids name the
+   conversation's own LLM (the SDK's `usage_id` and the agent server's label), so
+   when both carry a turn either is right and the fixed order makes the pick
+   stable rather than dict-ordered;
+2. failing that, the first agent bucket present — so a record with no turn drops
+   the clause instead of borrowing one;
+3. failing that, the largest bucket, which only happens when the record has no
+   agent bucket at all.
+
+So a turn-less `default` never shadows an `agent` that has one, and a sub-agent's
+turn is never reported as the conversation's.
+
+**A budget never invents a fraction, and never misstates one.** `Usage.cost` is
+None for an unpriced run and for one that mixes currencies, so a percentage there
+would be a fabricated `0%`. The cap is shown and the spend reported unknown, and
+the meter prints no bar at all rather than an empty one. One calculation feeds
+both the cost line and the meter, so they always carry the *same phrase*. That
+phrase says **`of budget`**, never `over budget` — `150% over budget` reads as
+2.5x the cap when the spend is 1.5x of it — and going over is *stated* rather than
+left to the rounding: 5.02 against 5.00 is 100.4%, which would print a bare
+`100%`, so the boundary keeps a decimal and gains `, over cap`
+(`100.4% of budget, over cap`). Two figures disagreeing on adjacent lines, or one
+figure claiming more than it measured, is worse than one honest line.
 
 **Sub-conversations in a search.** The cloud app server excludes them unless the
 request passes `include_sub_conversations=true` (`Filters.with_children` does
