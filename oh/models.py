@@ -373,9 +373,125 @@ def event_text(event: dict) -> str:
     return "\n".join(part for part in parts if part).strip()
 
 
+#: Every event kind the OpenHands SDK 1.73.1 and agent server can send, transcribed
+#: from `get_known_concrete_subclasses(Event)` plus the agent server's own
+#: `ServerErrorEvent`. `oh` speaks REST and cannot import them, so this is the
+#: inventory by hand -- and `tests/test_error_events.py` fails if a kind is added
+#: here without a sample event, and if any of them renders to nothing.
+KNOWN_EVENT_KINDS = frozenset(
+    {
+        "ACPToolCallEvent",
+        "ActionEvent",
+        "AgentErrorEvent",
+        "AskUserAnswerEvent",
+        "Condensation",
+        "CondensationRequest",
+        "CondensationSummaryEvent",
+        "ConfirmationDecisionEvent",
+        "ConversationErrorEvent",
+        "ConversationStateUpdateEvent",
+        "HookExecutionEvent",
+        "InterruptEvent",
+        "LLMCompletionLogEvent",
+        "MessageEditEvent",
+        "MessageEvent",
+        "ObservationEvent",
+        "PauseEvent",
+        "ReactionEvent",
+        "SecurityAnalysisEvent",
+        "ServerErrorEvent",
+        "StreamingDeltaEvent",
+        "SystemPromptEvent",
+        "TokenEvent",
+        "UserRejectObservation",
+    }
+)
+
+#: Kinds that report a failure and so carry a code/category and a message. Two come
+#: from the SDK -- `ConversationErrorEvent` ends the run, `AgentErrorEvent` is a tool
+#: failure the run continues past -- and one from the agent server, sent over its
+#: event socket rather than stored. All three must show their substance: the
+#: generic per-event line in `oh` used to drop them, which is why an errored
+#: conversation read as an empty view.
+ERROR_EVENT_KINDS = frozenset({"ConversationErrorEvent", "AgentErrorEvent", "ServerErrorEvent"})
+
+#: How much of an error's message the compact views keep.
+ERROR_TEXT_CHARS = 200
+
+
+@dataclass(frozen=True)
+class ErrorParts:
+    """An error event, split into what the compact views show.
+
+    `name` is what failed (a code, or the tool that raised), `qualifier` is the
+    classification in the words a reader needs, and `detail` is the message. Built
+    once so `--raw`'s one-line form and the chat view's two-line form cannot drift.
+    """
+
+    name: str
+    qualifier: str
+    detail: str
+
+
+def error_parts(event: dict) -> ErrorParts | None:
+    """The pieces of an error event, or None when `event` is not one.
+
+    Only the fields that are actually present are used: a `ServerErrorEvent` has no
+    classification, and an `AgentErrorEvent`'s is usually `unknown`, which says
+    nothing and is therefore dropped rather than printed.
+    """
+    kind = event.get("kind")
+    if kind not in ERROR_EVENT_KINDS:
+        return None
+
+    if kind == "AgentErrorEvent":
+        tool = str(event.get("tool_name") or "").strip()
+        name = f"{tool} failed" if tool else "the agent failed"
+    else:
+        name = str(event.get("code") or kind).strip() or kind
+
+    detail = str(event.get("error") or event.get("detail") or "").strip()
+    detail = " ".join(detail.split())
+    if len(detail) > ERROR_TEXT_CHARS:
+        detail = detail[: ERROR_TEXT_CHARS - 1] + "…"
+
+    return ErrorParts(name=name, qualifier=_error_qualifier(kind, event), detail=detail)
+
+
+def _error_qualifier(kind: str, event: dict) -> str:
+    """What the classification adds: how bad, whether to retry, who fixes it.
+
+    Each part is omitted when it would not say anything (`unknown` the reader
+    cannot use, `retryable: false` is the default expectation, `user_action: none`
+    asks nothing of them), so the line carries only actionable words.
+    """
+    classification = event.get("classification") or {}
+    if not isinstance(classification, dict):
+        classification = {}
+
+    parts = []
+    if kind == "ConversationErrorEvent":
+        # Documented in the SDK: this event means the run loop could not continue.
+        parts.append("the run ended")
+    if kind == "ServerErrorEvent":
+        parts.append("server")
+    category = str(classification.get("kind") or "").strip()
+    if category and category != "unknown":
+        parts.append(category)
+    if classification.get("retryable") is True:
+        parts.append("retryable")
+    action = str(classification.get("user_action") or "").strip()
+    if action and action != "none":
+        parts.append(f"fix: {action}")
+    return " · ".join(parts)
+
+
 def event_summary(event: dict) -> str:
     """One line describing an event, for `oh conv logs`."""
     kind = event.get("kind", "")
+    if kind in ERROR_EVENT_KINDS:
+        parts = error_parts(event)
+        return f"{parts.name}: {parts.detail}"[:120] if parts else kind
     if kind == "MessageEvent":
         message = event.get("llm_message") or event.get("message") or {}
         content = message.get("content") if isinstance(message, dict) else None

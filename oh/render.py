@@ -16,15 +16,25 @@ from rich.rule import Rule
 from rich.text import Text
 
 from . import ui
+from .models import ERROR_EVENT_KINDS, error_parts, event_summary
 
-# Events that carry no user-facing meaning.
+# Events that carry no user-facing meaning, hidden by decision rather than by
+# omission: each one is either a state push the chat never showed or a streaming
+# fragment a whole-window view has already resolved. Everything NOT listed here
+# gets a line, so a kind this view has no treatment for is still visible -- see
+# `print_unhandled`. Every entry must be a kind a server really sends (a test
+# keeps this a subset of `models.KNOWN_EVENT_KINDS`): hiding an invented kind
+# protects nothing, and an error kind may never be added here.
 NOISE = {
     "ConversationStateUpdateEvent",
     "StreamingDeltaEvent",
     "TokenEvent",
-    "ReasoningDeltaEvent",
     "SystemPromptEvent",
     "SecurityAnalysisEvent",
+    "LLMCompletionLogEvent",
+    "Condensation",
+    "CondensationRequest",
+    "CondensationSummaryEvent",
 }
 
 # Mirrors the UI's step categories (event-group-summary.ts).
@@ -250,11 +260,15 @@ class ConversationRenderer:
                 self._steps.append(step)
             elif kind == "ObservationEvent":
                 self._observe(event, action_by_id)
-            elif kind == "ErrorEvent":
+            elif kind in ERROR_EVENT_KINDS:
                 self._flush()
-                detail = event.get("detail") or event.get("message") or "error"
-                self.console.print(f"[err]✗[/] {ui.escape(detail)}")
-            # everything else is plumbing
+                print_error(self.console, event)
+            else:
+                # A kind this view has no treatment for still gets a line: an event
+                # that renders as nothing is indistinguishable from an event that
+                # never arrived, which is how every error event went unseen here.
+                self._flush()
+                print_unhandled(self.console, event)
         self._flush()
 
     # -- internals ------------------------------------------------------
@@ -372,6 +386,51 @@ def message_block(console: Console, event: dict) -> None:
     console.print(Rule(style=style))
 
 
+def print_error(console: Console, event: dict) -> None:
+    """One error event: what failed, how bad, and what it said.
+
+    Two lines, because the two answer different questions: `✗ LLMAuthenticationError
+    · the run ended · auth · fix: settings` says what to do about it, and the
+    message underneath is the server's own words. `error_parts` decides both, so
+    this and `--raw`'s one-line form cannot disagree. Both wrap to the console
+    width -- a provider error is often a page of JSON, and one unwrapped line of
+    it would hide the rest behind the terminal edge.
+    """
+    parts = error_parts(event)
+    if parts is None:
+        print_unhandled(console, event)
+        return
+    line = Text()
+    line.append("✗ ", style="err")
+    line.append(parts.name, style="err")
+    if parts.qualifier:
+        line.append(f" · {parts.qualifier}", style="dim")
+    console.print(line)
+    if parts.detail:
+        # Its own paragraph: a long message wraps to the console width, and the
+        # ✗ line above already says whose message it is. Not indented with
+        # `Padding`, which pads every line out to the full width with trailing
+        # spaces and so changes what `conv logs | cat` shows.
+        console.print(Text(parts.detail))
+
+
+def print_unhandled(console: Console, event: dict) -> None:
+    """A line for an event kind this view has no treatment for.
+
+    Names the kind at minimum, plus the one-line summary when there is one, so a
+    kind added to the server later shows up instead of vanishing. `NOISE` is
+    filtered by the caller: this is for kinds hidden by accident, not by decision.
+    """
+    kind = str(event.get("kind") or "?")
+    summary = event_summary(event)
+    line = Text()
+    line.append("▸ ", style=ui.META_STYLE)
+    line.append(kind, style=ui.META_STYLE)
+    if summary and summary != kind:
+        line.append(f"  {summary}")
+    console.print(line)
+
+
 @dataclass
 class StreamRenderer:
     """Render events as they arrive, for `conv logs --follow`.
@@ -403,9 +462,10 @@ class StreamRenderer:
                 status = observation_status(observation)
                 if status not in (None, "ok"):
                     self.console.print(f"[err]✗ {ui.escape(status)}[/]")
-            elif kind == "ErrorEvent":
-                detail = event.get("detail") or event.get("message") or "error"
-                self.console.print(f"[err]✗[/] {ui.escape(detail)}")
+            elif kind in ERROR_EVENT_KINDS:
+                print_error(self.console, event)
+            else:
+                print_unhandled(self.console, event)
 
 
 def render(

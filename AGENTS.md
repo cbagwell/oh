@@ -403,6 +403,31 @@ Follow only events newer than the newest one already shown; a poll returns the
 newest page, which with a small `--limit` still holds older events that were
 never displayed.
 
+**Every event kind shows something, or is plumbing on purpose.** `NOISE` is the
+list of kinds this view hides *by decision* (state pushes, streaming fragments,
+condensations) — anything else gets a line, even a kind nothing here has a
+treatment for, because an event that renders as nothing is indistinguishable
+from an event that never arrived. That is not hypothetical: `render.py` matched
+`"ErrorEvent"` for the project's whole life, no OpenHands server has ever sent
+that kind, and every errored conversation therefore read as an empty view. The
+error kinds are `ConversationErrorEvent` (the run loop could not continue),
+`AgentErrorEvent` (a tool failure the run continues past) and the agent server's
+`ServerErrorEvent`; all three print `✗ <what failed> · <classification>` and then
+the message, and none of them may ever be added to `NOISE` (a test enforces it).
+`oh/models.py` holds the inventory (`KNOWN_EVENT_KINDS`, transcribed from the
+SDK's `get_known_concrete_subclasses(Event)` plus `ServerErrorEvent` because this
+CLI speaks REST and cannot import them) and `error_parts`, the single place that
+decides an error's text — so `--raw`'s one-line form and the chat view's two-line
+form cannot drift. `tests/test_error_events.py` requires a sample event for every
+kind in the inventory, renders each through both renderers, and refuses a `NOISE`
+entry the inventory does not carry — so a kind *added to the inventory* fails the
+suite until it has a sample and renders, or is declared plumbing. A kind the
+inventory has never heard of is not caught: nothing here can see a server start
+sending one, and the comparison against the SDK's own event classes runs only
+where `openhands.sdk` is importable, which CI is not. Fixtures must come from
+a real payload: a hand-written `{"kind": "..."}` that no server sends is how the
+bug above stayed green.
+
 **Ids.** Every command takes a *conversation* id; `oh sandbox` is the only
 group that also takes a sandbox id. Short ids expand like git SHAs; an
 ambiguous one lists candidates on stderr and exits 2.
