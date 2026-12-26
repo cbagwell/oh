@@ -71,6 +71,7 @@ oh conv logs 68c7d7ad --json     # raw events for scripts (no footer, nothing ex
 oh conv logs 68c7d7ad --tool terminal -xx   # the shell session, every line of output
 oh conv logs 68c7d7ad --kind ActionEvent,ObservationEvent -x   # just the steps, no chatter
 oh conv logs 68c7d7ad --source agent --kind MessageEvent -x   # just what the model said and did
+oh conv logs 68c7d7ad --kind ConversationErrorEvent   # why it stopped, when it ended in `error`
 oh conv logs 68c7d7ad -f         # keep the view, print new steps as they arrive (full output)
 oh conv subagents 68c7d7ad       # sub-agents the agent delegated to, with tokens and their ids
 oh conv logs 68c7d7ad/3f2a       # one sub-agent's own timeline

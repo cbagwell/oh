@@ -2290,7 +2290,13 @@ def test_table_escapes_markup_from_the_server(monkeypatch):
     assert "[bold red]not markup[/]" in buf.getvalue()
 
 
-def test_renderer_escapes_an_error_event_detail():
+def test_renderer_escapes_a_conversation_error_detail():
+    """Built from a real `ConversationErrorEvent`; `"ErrorEvent"` is not a kind.
+
+    The fixture used to be `{"kind": "ErrorEvent", ...}`, which no OpenHands server
+    emits -- so this test passed while the renderer had no branch a real server
+    could ever reach, and an errored conversation rendered as an empty view.
+    """
     from io import StringIO
 
     from rich.console import Console
@@ -2300,9 +2306,20 @@ def test_renderer_escapes_an_error_event_detail():
     buf = StringIO()
     renderer = render.ConversationRenderer(console=Console(file=buf, width=100, no_color=True))
 
-    renderer.render([{"kind": "ErrorEvent", "detail": "[not-a-tag] boom"}])
+    renderer.render(
+        [
+            {
+                "kind": "ConversationErrorEvent",
+                "source": "environment",
+                "code": "[bold red]boom[/]",
+                "detail": "[not-a-tag] boom",
+                "classification": {"kind": "auth", "retryable": False, "user_action": "settings"},
+            }
+        ]
+    )
 
     assert "[not-a-tag] boom" in buf.getvalue()
+    assert "[bold red]boom[/]" in buf.getvalue()
 
 
 def _logs_event(kind, *, source="agent", tool=None, action=None, observation=None, id="e", **extra):
@@ -2409,6 +2426,117 @@ def test_conv_logs_renders_messages(monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "hello from the log" in result.output
+
+
+_LLM_AUTH_EVENT = {
+    "kind": "ConversationErrorEvent",
+    "id": "e9",
+    "source": "environment",
+    "timestamp": "2026-12-26T20:14:01",
+    "code": "LLMAuthenticationError",
+    "detail": "Your LLM API key appears to be invalid or has expired.",
+    "classification": {"kind": "auth", "retryable": False, "user_action": "settings"},
+}
+
+
+def test_conv_logs_renders_a_conversation_error(monkeypatch):
+    """The bug this branch fixes: an errored run showed nothing at all."""
+    target = _LogsTarget(
+        [
+            [
+                _logs_event(
+                    "MessageEvent",
+                    source="user",
+                    llm_message={"role": "user", "content": [{"type": "text", "text": "go"}]},
+                ),
+                _LLM_AUTH_EVENT,
+            ]
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1"])
+
+    assert result.exit_code == 0, result.output
+    assert "✗ LLMAuthenticationError · the run ended · auth · fix: settings" in result.output
+    assert "Your LLM API key appears to be invalid or has expired." in result.output
+
+
+def test_conv_logs_kind_filter_for_an_error_kind_is_not_an_empty_view(monkeypatch):
+    """`--kind ConversationErrorEvent` used to print zero bytes and exit 0."""
+    target = _LogsTarget([[_LLM_AUTH_EVENT]])
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--kind", "ConversationErrorEvent"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip(), "the error kind rendered nothing"
+    assert "LLMAuthenticationError" in result.output
+
+
+def test_conv_logs_raw_shows_the_error_message(monkeypatch):
+    target = _LogsTarget([[_LLM_AUTH_EVENT]])
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--raw"])
+
+    assert result.exit_code == 0, result.output
+    # The kind was always on the line; the message is what used to be missing.
+    assert "ConversationErrorEvent" in result.output
+    assert (
+        "LLMAuthenticationError: Your LLM API key appears to be invalid or has expired."
+        in result.output
+    )
+
+
+def test_conv_logs_json_is_still_the_raw_event(monkeypatch):
+    target = _LogsTarget([[_LLM_AUTH_EVENT]])
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == [_LLM_AUTH_EVENT]
+
+
+def test_rendering_an_error_costs_no_request(monkeypatch):
+    """Display-only: the fetches must not change because an error is now drawn.
+
+    Compared against the same conversation with the error event replaced by a
+    plain message, so the only difference between the two runs is what got
+    rendered -- not how many pages were asked for, or with which filters.
+    """
+    pages_with = [
+        [
+            _logs_event(
+                "MessageEvent",
+                source="user",
+                llm_message={"role": "user", "content": [{"type": "text", "text": "go"}]},
+            ),
+            _LLM_AUTH_EVENT,
+        ]
+    ]
+    pages_without = [
+        [
+            _logs_event(
+                "MessageEvent",
+                source="user",
+                llm_message={"role": "user", "content": [{"type": "text", "text": "go"}]},
+            ),
+            _logs_event("MessageEvent", source="agent", llm_message={"role": "agent"}),
+        ]
+    ]
+
+    calls = {}
+    for name, pages in (("with", pages_with), ("without", pages_without)):
+        target = _LogsTarget(pages)
+        _fake_target(monkeypatch, target)
+        result = CliRunner().invoke(main, ["conv", "logs", "c1"])
+        assert result.exit_code == 0, result.output
+        calls[name] = target.calls
+
+    assert calls["with"] == calls["without"]
+    assert len(calls["with"]) == 1, calls["with"]
 
 
 def test_conv_logs_tool_filter_takes_comma_lists_and_repeats(monkeypatch):
