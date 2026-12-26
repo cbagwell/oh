@@ -277,6 +277,32 @@ def test_resolve_id_says_how_many_it_scanned_when_the_cap_bites():
     assert "full id" in str(exc.value)
 
 
+def test_resolve_conversation_returns_the_row_the_prefix_scan_already_had():
+    """A short id needs no extra request: the scan hands back the whole row."""
+    calls: list[dict] = []
+    with make_client(_search_handler([dict(CLOUD_ITEM, id="abcd111")], calls)) as client:
+        found = CloudTarget(_cloud_host(), client).resolve_conversation("abcd")
+
+    assert found.id == "abcd111"
+    # One search, and nothing else: the record came with it.
+    assert len(calls) == 1
+
+
+def test_resolve_conversation_reads_a_full_id_once():
+    """A full id skips the scan, so the record has to be fetched — exactly once."""
+    seen: list[str] = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json=[dict(CLOUD_ITEM, id="a" * 32)])
+
+    with make_client(handler) as client:
+        found = CloudTarget(_cloud_host(), client).resolve_conversation("a" * 32)
+
+    assert found.id == "a" * 32
+    assert len(seen) == 1  # the record read, no scan
+
+
 def test_resolve_id_paginates():
     page2 = dict(CLOUD_ITEM, id="zzz999", title="Older")
     pages = {

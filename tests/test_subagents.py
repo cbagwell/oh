@@ -11,7 +11,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from oh import render, subagents
+from oh import render, subagents, ui
 from oh import targets as targets_mod
 from oh.cli import conv_read as conv_read_mod
 from oh.cli import main
@@ -465,6 +465,10 @@ def test_conv_subagents_json_shape(monkeypatch):
             "started_at": "2026-01-01T00:59:30",
             "ended_at": "2026-01-01T01:00:20",
             "raw_bytes": records[0]["raw_bytes"],
+            # The one deliberate addition to this contract: per-sub-agent tokens,
+            # null here because this archive saved no state. The text view prints
+            # `-` for the same row, so null and 0 must not be conflated.
+            "tokens": None,
         }
     ]
 
@@ -476,6 +480,236 @@ def test_conv_subagents_says_when_there_are_none(monkeypatch):
 
     assert result.exit_code == 0
     assert "no sub-agents" in result.output
+
+
+# -- usage: read from each sub-agent's own saved state, no extra request ------
+
+
+def _state(prompt: int, completion: int, cost: float = 0.0) -> bytes:
+    """A sub-agent's `base_state.json`, reduced to the part usage reads."""
+    snapshot = {
+        "accumulated_token_usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+        }
+    }
+    if cost:
+        snapshot["accumulated_cost"] = cost
+        snapshot["cost_by_currency"] = {"USD": cost}
+    return json.dumps({"stats": {"usage_to_metrics": {"default": snapshot}}}).encode()
+
+
+def _state_with_snapshot(tokens: dict) -> bytes:
+    """A state whose token counters are whatever the caller passes (valid JSON)."""
+    return json.dumps(
+        {"stats": {"usage_to_metrics": {"default": {"accumulated_token_usage": tokens}}}}
+    ).encode()
+
+
+def _archive_with_state(*states: tuple[str, bytes | None]) -> bytes:
+    """One delegation per entry: its events, plus its state when one was saved."""
+    members: dict[str, bytes] = {}
+    for sub_id, state in states:
+        members[f"subagents/{sub_id}/events/event-00000-0.json"] = json.dumps(
+            {
+                "kind": "MessageEvent",
+                "timestamp": "2026-01-01T00:59:30",
+                "llm_message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            }
+        ).encode()
+        if state is not None:
+            members[f"subagents/{sub_id}/base_state.json"] = state
+    return _tar(members)
+
+
+def test_parse_archive_reads_each_subagents_own_usage():
+    data = _archive_with_state((SUB_A, _state(1_000, 10)), (SUB_B, _state(4_000, 40)))
+
+    subs = {sub.id: sub for sub in subagents.parse_archive(data, subagents.SUBAGENTS_DIR)}
+
+    assert subs[SUB_A].usage is not None
+    assert subs[SUB_A].usage.tokens.total == 1_010
+    assert subs[SUB_B].usage.tokens.total == 4_040
+
+
+def test_parse_archive_keeps_a_state_only_directory_out_of_the_listing():
+    """A delegation that died before writing an event stays invisible, as before."""
+    data = _tar({f"subagents/{SUB_A}/base_state.json": _state(10, 1)})
+
+    assert subagents.parse_archive(data, subagents.SUBAGENTS_DIR) == []
+
+
+def test_parse_archive_survives_unreadable_state():
+    data = _archive_with_state((SUB_A, b"not json"))
+
+    subs = subagents.parse_archive(data, subagents.SUBAGENTS_DIR)
+
+    assert len(subs) == 1
+    assert subs[0].usage is None
+
+
+def test_parse_archive_survives_state_whose_fields_cannot_be_read():
+    """M1: valid JSON with a re-typed counter must not escape as a ValueError."""
+    data = _archive_with_state((SUB_A, _state_with_snapshot({"prompt_tokens": "2.5"})))
+
+    subs = subagents.parse_archive(data, subagents.SUBAGENTS_DIR)
+
+    assert len(subs) == 1
+    assert subs[0].usage is None
+
+
+def test_conv_subagents_reports_a_corrupt_state_as_no_usage(monkeypatch):
+    """M1, end to end: the row says `-`, the command does not traceback."""
+    _harness(
+        monkeypatch,
+        _parent_events(),
+        {
+            "/store/c1/subagents": _archive_with_state(
+                (SUB_A, _state(1_000, 0)),
+                (SUB_B, _state_with_snapshot({"cache_read_tokens": "lots"})),
+            )
+        },
+    )
+
+    result = CliRunner().invoke(main, ["conv", "subagents", CID[:8]])
+
+    assert result.exit_code == 0, result.output
+    assert "Traceback" not in result.output
+    assert "1K tok" in result.output
+    assert "       - tok" in result.output
+
+
+def test_conv_subagents_keeps_a_long_agent_name_from_wrapping(monkeypatch):
+    """M2: the label yields, not the row: rich wraps a Text, it never cuts one."""
+    long_name = "a-very-long-agent-name"
+    action = _task_action("do the thing", long_name, action_id="a1")
+    action["timestamp"] = "2026-01-01T01:00:00+00:00"
+    action["source"] = "agent"
+    events = [_parent_events()[0], action]
+    _harness(
+        monkeypatch,
+        events,
+        {"/store/c1/subagents": _archive_with_state((SUB_A, _state(1_000, 0)))},
+    )
+    monkeypatch.setattr(ui, "console", _console(width=92))
+
+    result = CliRunner().invoke(main, ["conv", "subagents", CID[:8]])
+
+    assert result.exit_code == 0, result.output
+    row = next(line for line in result.output.splitlines() if "events" in line)
+    assert len(row) <= 92, row
+    assert long_name not in row
+    assert "a-very-long-ag…" in row
+
+
+@pytest.mark.parametrize("kind", ["local", "cloud"])
+def test_conv_subagents_shows_tokens_and_their_total(monkeypatch, kind):
+    """Both planes read the same archive, so the column must not depend on one."""
+    harness = _harness(
+        monkeypatch,
+        _parent_events(),
+        {
+            "/store/c1/subagents": _archive_with_state(
+                (SUB_A, _state(100_000, 12_000)), (SUB_B, _state(60_000, 4_000))
+            )
+        },
+    )
+    harness.host = SimpleNamespace(name="fake", kind=kind)
+    # Every request the command makes, so an extra one fails this test.
+    events: list[str | None] = []
+    original = harness.events_page
+
+    def counting(*args, **kwargs):
+        events.append(kwargs.get("kind"))
+        return original(*args, **kwargs)
+
+    harness.events_page = counting
+
+    result = CliRunner().invoke(main, ["conv", "subagents", CID[:8]])
+
+    assert result.exit_code == 0, result.output
+    assert "112K tok" in result.output
+    assert "64K tok" in result.output
+    assert "176K tokens in 2 sub-agents" in result.output
+    # One archive read and the `task` walk: the same two calls as before usage.
+    assert harness._sandbox.paths == ["/store/c1/subagents"]
+    assert events == ["ActionEvent"]
+
+    harness._sandbox.paths.clear()
+    events.clear()
+
+    result = CliRunner().invoke(main, ["--json", "conv", "subagents", CID[:8]])
+
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.output)
+    assert [row["tokens"] for row in rows] == [112_000, 64_000]
+    # The JSON adds no request either: the numbers come from that same archive.
+    assert harness._sandbox.paths == ["/store/c1/subagents"]
+    assert events == ["ActionEvent"]
+
+
+def test_conv_subagents_json_leaves_tokens_null_when_no_state_was_saved(monkeypatch):
+    """A row with no saved state says null, matching the text view's `-`."""
+    _harness(
+        monkeypatch,
+        _parent_events(),
+        {"/store/c1/subagents": _archive_with_state((SUB_A, _state(1_000, 0)), (SUB_B, None))},
+    )
+
+    result = CliRunner().invoke(main, ["--json", "conv", "subagents", CID[:8]])
+
+    assert result.exit_code == 0, result.output
+    assert [row["tokens"] for row in json.loads(result.output)] == [1_000, None]
+
+
+def test_conv_subagents_says_when_a_subagent_has_no_recorded_usage(monkeypatch):
+    _harness(
+        monkeypatch,
+        _parent_events(),
+        {"/store/c1/subagents": _archive_with_state((SUB_A, _state(1_000, 0)), (SUB_B, None))},
+    )
+
+    result = CliRunner().invoke(main, ["conv", "subagents", CID[:8]])
+
+    assert result.exit_code == 0, result.output
+    assert "1K tok" in result.output
+    # The row with no state must not read as "spent nothing".
+    assert "       - tok" in result.output
+    assert "1K tokens in 1 sub-agent" in result.output
+    assert "1 with no recorded usage" in result.output
+
+
+def test_conv_subagents_leaves_the_column_out_when_nothing_was_saved(monkeypatch):
+    """No state anywhere: a column of dashes would be noise, so there is none."""
+    _harness(monkeypatch, _parent_events(), {"/store/c1/subagents": _sub_events()})
+
+    result = CliRunner().invoke(main, ["conv", "subagents", CID[:8]])
+
+    assert result.exit_code == 0, result.output
+    assert "tok" not in result.output
+    assert "recorded usage" not in result.output
+
+
+def test_conv_subagents_drops_the_clock_range_before_the_token_column(monkeypatch):
+    """Narrow terminal: tokens are the point, the time range is what gives way."""
+    _harness(
+        monkeypatch,
+        _parent_events(),
+        {"/store/c1/subagents": _archive_with_state((SUB_A, _state(1_000, 0)))},
+    )
+    monkeypatch.setattr(ui, "console", _console(width=80))
+
+    result = CliRunner().invoke(main, ["conv", "subagents", CID[:8]])
+
+    assert result.exit_code == 0, result.output
+    assert "1K tok" in result.output
+    assert "00:59:30–" not in result.output
+
+
+def _console(width: int):
+    from rich.console import Console
+
+    return Console(width=width, force_terminal=False)
 
 
 def test_conv_logs_reads_one_subagent_and_keeps_json_flat(monkeypatch):

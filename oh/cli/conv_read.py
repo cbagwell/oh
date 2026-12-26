@@ -10,6 +10,8 @@ import click
 from rich.text import Text
 
 from .. import render, subagents, targets, ui
+from ..errors import InvalidArgument, TargetError
+from ..usage import SUBAGENT_PREFIX, Tokens, Usage, abbr
 from .common import (
     UsageError,
     check_plane_filters,
@@ -23,6 +25,44 @@ from .common import (
 )
 from .conv import _archived_label, _archived_partition, _snippet, conv
 from .workspace import _sandbox_for
+
+#: Execution statuses in which a delegation may still be producing usage. The
+#: parent's `task:<id>` bucket is written when the task ends, so on these the
+#: `sub-agents:` figure is a floor rather than a total.
+UNSETTLED_STATUSES = frozenset({"running", "waiting_for_confirmation", "paused"})
+
+
+def _wants_footer(*, as_json: bool, follow: bool, console=None) -> bool:
+    """Whether this log run should end with the usage footer.
+
+    A footer is for a human watching a finished view: not under `--json`, not
+    while following (the numbers are partial and the stream only ends on a
+    signal), and not when stdout is a pipe — so `oh conv logs … > file` stays
+    byte-identical and costs nothing extra.
+    """
+    sink = console if console is not None else ui.console
+    return not as_json and not follow and sink.is_terminal
+
+
+def _usage_footer(usage: Usage | None) -> str | None:
+    """The usage recap printed under a log view, or None when the record has none."""
+    if not usage:
+        return None
+    return f"── {usage.summary()} ──"
+
+
+def _print_footer(footer: str | None, *, missing: str | None = None) -> None:
+    """The usage line under a log view, or why it is not there.
+
+    Both go at the same place — after the events — because a footer that says the
+    record could not be read is still a footer: printed at the top, before the
+    view it belongs to, it would look like the run had died.
+    """
+    if footer is not None:
+        ui.console.print()
+        ui.console.print(Text(footer, style="dim"))
+    elif missing is not None:
+        ui.warn(missing)
 
 
 @conv.command("list")
@@ -208,6 +248,11 @@ def conv_list(
     project = ui.Col("REPO", width=24) if has_repos else ui.Col("WORKSPACE", width=32)
     if wide or width >= 120:
         cols.append(project)
+    # Tokens last among the optional columns, so adding it never reorders what is
+    # already there. 100 columns is where the count is worth the title it costs;
+    # below that the table is byte-identical to before it existed.
+    if wide or width >= 100:
+        cols.append(ui.Col("TOKENS", width=8))
     if wide:
         cols.append(ui.Col("TAGS", width=24))
 
@@ -249,6 +294,8 @@ def conv_list(
             "UPDATED": (short_time(item.updated_at), ui.META_STYLE),
             "REPO": ui.cell(truncate(item.repo or "-", 24), ui.ID_STYLE),
             "WORKSPACE": ui.cell(short_workspace(item.workspace, 32), ui.ID_STYLE),
+            # A dash, not `0`: a record with no metrics is unknown, not empty.
+            "TOKENS": ui.cell(abbr(item.usage.tokens.total) if item.usage else "-", ui.META_STYLE),
             "TAGS": ui.cell(
                 truncate(
                     ", ".join(f"{key}={value}" for key, value in sorted(item.tags.items())) or "-",
@@ -330,6 +377,31 @@ def conv_show(ctx: click.Context, conversation: str, host_arg: str | None) -> No
     ]
     rows += [
         ("model", item.model or "-", ""),
+    ]
+    # Usage sits next to the model it was spent on, and only when the record has
+    # it: an older conversation carries no metrics, and a row of dashes would
+    # claim it spent nothing.
+    usage = item.usage
+    if usage:
+        rows.append(("usage", usage.summary(), ""))
+        delegated = usage.delegated()
+        if delegated is not None:
+            # The parent's `task:<id>` bucket is written when a delegation ends, so
+            # a task still running is missing here while `conv subagents` may
+            # already have its saved state. Name the instant instead of letting the
+            # two commands look contradictory.
+            if (item.status or "").lower() in UNSETTLED_STATUSES:
+                delegated += " · a delegation may still be running"
+            rows.append(("sub-agents", delegated, ""))
+        # Deliberately no pending row when nothing has settled. "A delegation is
+        # running" is not on the record: `task` sub-agents are not catalog children
+        # (so `sub_conversation_ids` cannot see them), and their bucket only exists
+        # once the task ends. Telling a running conversation that never delegated
+        # apart from one mid-delegation would take an events read, which the
+        # zero-request rule forbids -- and a row invented without it would be the
+        # guess this module exists to avoid. `conv subagents` reads the archive and
+        # does list a live delegation, so the reader has a truthful place to look.
+    rows += [
         ("created", short_time(item.created_at), ui.META_STYLE),
         ("updated", short_time(item.updated_at), ui.META_STYLE),
         ("archived", _archived_label(item), "yellow" if targets.is_archived(item) else "dim"),
@@ -856,8 +928,12 @@ def _log_subagent(
     preview_lines: int,
     from_start: bool,
     as_json: bool,
-) -> None:
-    """One sub-agent's own timeline, rendered like any other conversation."""
+) -> subagents.SubAgent | None:
+    """One sub-agent's own timeline, rendered like any other conversation.
+
+    Returns the sub-agent it read, so the caller can print that sub-agent's own
+    usage under the view without reading anything again.
+    """
     full_id = len(selector) >= subagents.FULL_ID_LENGTH and all(
         char in "0123456789abcdef" for char in selector.lower()
     )
@@ -881,7 +957,7 @@ def _log_subagent(
     ordered = matched[:limit] if from_start else matched[-limit:]
     if as_json:
         click.echo(jsonlib.dumps(ordered, indent=2))
-        return
+        return None
     if not raw:
         ui.console.print(
             f"[dim]{ui.escape(sub.label)} sub-agent of {ui.escape(conversation_id[:8])}"
@@ -903,6 +979,7 @@ def _log_subagent(
             truncated=False,
             scanned=sub.count,
         )
+    return sub
 
 
 @conv.command("subagents")
@@ -947,6 +1024,10 @@ def conv_subagents(
                         "started_at": sub.first,
                         "ended_at": sub.last,
                         "raw_bytes": sub.raw_bytes,
+                        # Total tokens from the sub-agent's own saved state, and null
+                        # when it has none: the text view prints `-` for the same
+                        # case, because 0 would read as "spent nothing".
+                        "tokens": sub.usage.tokens.total if sub.usage is not None else None,
                     }
                     for sub in subs
                 ],
@@ -957,15 +1038,326 @@ def conv_subagents(
     if not subs:
         ui.warn("no sub-agents in this conversation")
         return
+    # Tokens are what make two sub-agents comparable; the clock range is the first
+    # thing to go on a narrow terminal, which is the convention `conv list` uses.
+    show_tokens = any(sub.usage is not None for sub in subs)
+    wide = ui.console.width >= 92
+    # The label is the only free-form field on the row, so it is what gives way
+    # when the terminal is narrow: rich wraps a Text, it never cuts one, so a long
+    # agent name would push the row past the edge instead of being clipped.
+    address_len = len(subs[0].address(conversation_id))
+    fixed = 2 + 2 + address_len + 13 + (14 if show_tokens else 0) + (19 if wide else 0)
+    label_width = max(8, min(15, ui.console.width - fixed - 2))
+    spent = Tokens()
+    counted = 0
     for index, sub in enumerate(subs, 1):
         header = Text()
         header.append(f"{index:>2}", style="dim")
         header.append(f"  {sub.address(conversation_id)}", style=f"bold {ui.ID_STYLE}")
-        header.append(f"  {sub.label:<15}", style="")
+        header.append(f"  {truncate(sub.label, label_width):<{label_width}}", style="")
         header.append(f"  {sub.count:>4} events", style="dim")
-        header.append(f"  {sub.first[11:19]}–{sub.last[11:19]}", style=ui.META_STYLE)
+        if show_tokens:
+            if sub.usage is None:
+                header.append(f"  {'-':>8} tok", style="dim")
+            else:
+                spent = spent + sub.usage.tokens
+                counted += 1
+                header.append(f"  {abbr(sub.usage.tokens.total):>8} tok", style="")
+        if wide:
+            header.append(f"  {sub.first[11:19]}–{sub.last[11:19]}", style=ui.META_STYLE)
         ui.console.print(header)
+    if show_tokens:
+        plural = "s" if counted > 1 else ""
+        detail = f"{abbr(spent.total)} tokens in {counted} sub-agent{plural}"
+        missing = len(subs) - counted
+        if missing:
+            # The archive has no readable state for these: say so rather than let a
+            # row of dashes read as "spent nothing".
+            detail += f" · {missing} with no recorded usage"
+        ui.hint(detail)
     ui.hint(f"oh conv logs {conversation_id[:8]}/<id> to read one")
+
+
+#: What a usage bucket key means, for a reader who has never seen one. Keys come
+#: from the SDK's LLM registry, so `task:<id>` is a delegated sub-agent (its usage
+#: only lands here once the task ends) and `condenser` is the condenser's own
+#: spend. `default` is the LLM's own default usage id, i.e. the agent itself.
+#: Unknown keys are shown verbatim rather than guessed at.
+_BUCKET_KINDS = {
+    "default": "agent",
+    "agent": "agent",
+    "condenser": "condenser",
+    "title": "title generation",
+    "acp-managed": "ACP agent",
+}
+
+#: `model_name` uses this sentinel for a rollup that mixes models, so it is not a
+#: model and must not read like one — least of all next to a bucket of the same
+#: name.
+UNATTRIBUTED_MODEL = "default"
+
+
+def _bucket_kind(name: str) -> str:
+    """A human label for a usage bucket key."""
+    if name.startswith(SUBAGENT_PREFIX):
+        return "sub-agent"
+    if name.startswith("profile:"):
+        return "switched-in profile"
+    return _BUCKET_KINDS.get(name, "")
+
+
+def _model_label(model: str) -> str:
+    """A snapshot's `model_name`, with the mixed-rollup sentinel named as such."""
+    if model == UNATTRIBUTED_MODEL:
+        return "unattributed"
+    return model or "unattributed"
+
+
+def _usage_breakdown(usage: Usage, by: str) -> list[tuple[str, str, Tokens, float]]:
+    """The rows `--by` asks for: (key, annotation, tokens, money-for-ordering)."""
+    grouped: dict[str, list] = {}
+    for name, tokens in usage.buckets.items():
+        if by == "model":
+            key, note = _model_label(usage.bucket_models.get(name) or ""), ""
+        elif by == "kind":
+            key, note = _bucket_kind(name) or name, ""
+        else:
+            key = name
+            kind = _bucket_kind(name)
+            # Only annotate when the label adds something: `condenser (condenser)`
+            # is noise, `default (agent)` is the whole point.
+            note = kind if kind and kind != name else ""
+        entry = grouped.setdefault(key, [note, Tokens(), 0.0])
+        entry[1] = entry[1] + tokens
+        entry[2] += usage.bucket_costs.get(name, 0.0)
+    return [(key, note, tokens, cost) for key, (note, tokens, cost) in grouped.items()]
+
+
+def _breakdown_unavailable(host_kind: str) -> str:
+    """Why there is no per-bucket split, in the plane's own terms."""
+    if host_kind == "cloud":
+        return "this plane reports one total, not a breakdown"
+    return "this record carries no per-bucket usage"
+
+
+def _budget(usage: Usage) -> tuple[str | None, str | None, float | None]:
+    """`(cost-line suffix, phrase for the meter, ratio of the cap spent)`.
+
+    One calculation feeds both lines, so the two can never print different
+    percentages. Three rules it has to keep:
+
+    - `None` ratio means the spend is not a number this record can give — an
+      unpriced run, or one that mixes currencies with no single total. Nothing
+      downstream may turn that into `0%`, because a fabricated zero is the figure
+      this module exists to keep off the screen.
+    - the phrase says `of budget`, never `over budget`: `150% over budget` reads
+      as 2.5x the cap when the spend is 1.5x of it.
+    - going over is *said*, not left to the rounding: 5.02 against 5.00 is 100.4%,
+      which rounds to a bare `100%` and would understate it, so the boundary gets
+      a decimal and the phrase gains `over cap`.
+    """
+    if not usage.max_budget:
+        return None, None, None
+    cap = f"${usage.max_budget:.4f}"
+    spent = usage.cost
+    if spent is None:
+        return (
+            f"budget {cap} (spend unknown)",
+            f"spend unknown (cap of {cap})",
+            None,
+        )
+    ratio = spent / usage.max_budget
+    percent = ratio * 100
+    at_boundary = round(percent) == 100 and abs(percent - 100) > 1e-9
+    figure = f"{percent:.1f}%" if at_boundary else f"{percent:.0f}%"
+    phrase = f"{figure} of budget" + (", over cap" if ratio > 1 else "")
+    return f"budget {cap} ({phrase})", phrase, ratio
+
+
+def _context_line(usage: Usage) -> str | None:
+    """The run's last turn beside the model's window — never one called a peak.
+
+    `context_window` on the wire is `effective_max_input_tokens`: the model's
+    capacity, identical for every conversation on that model. Calling it a peak
+    printed a 1.05M "peak" for a run that spent 26K.
+    """
+    turn = abbr(usage.per_turn_token)
+    if not usage.context_window:
+        return f"{turn} last turn" if usage.per_turn_token else None
+    window = abbr(usage.context_window)
+    if not usage.per_turn_token:
+        return f"{window} window"
+    full = usage.per_turn_token / usage.context_window * 100
+    return f"{turn} last turn, {full:.0f}% of a {window} window"
+
+
+@conv.command("usage")
+@click.argument("conversation", required=True)
+@click.option("--host", "host_arg", help="Host name or URL.")
+@click.option(
+    "--by",
+    "group_by",
+    type=click.Choice(["bucket", "model", "kind"]),
+    default="bucket",
+    show_default=True,
+    help="Split the tokens by usage bucket, model, or kind of LLM.",
+)
+@click.option(
+    "--sort",
+    "sort_by",
+    type=click.Choice(["tokens", "cache", "cost"]),
+    default="tokens",
+    show_default=True,
+    help="Order the rows by size, cache reads, or money (cost needs a priced run).",
+)
+@click.option("--top", type=click.IntRange(min=1), help="Show only the first N rows.")
+@click.option(
+    "--meter",
+    is_flag=True,
+    help="Draw the spend against the conversation's own budget, when it has one.",
+)
+@click.pass_context
+@handles_errors
+def conv_usage(
+    ctx: click.Context,
+    conversation: str,
+    host_arg: str | None,
+    group_by: str,
+    sort_by: str,
+    top: int | None,
+    meter: bool,
+) -> None:
+    """What one conversation consumed: tokens, cache, context, and money if priced.
+
+    `--by bucket` shows where the tokens went — the agent itself, the condenser,
+    each delegated `task:<id>` sub-agent — which is the only usage signal a free
+    model still moves. Cloud reports a single total and says so rather than
+    showing an empty table.
+    """
+    as_json = ctx.obj["json"]
+    resolved = load_resolved(host_arg)
+    with targets.target_for(resolved.host) as target:
+        item = target.resolve_conversation(conversation)
+    usage = item.usage
+
+    if as_json:
+        payload: dict = {
+            "conversation_id": item.id,
+            "status": item.status,
+            "usage": usage.as_dict() if usage else None,
+        }
+        if usage and usage.buckets:
+            payload["models"] = {
+                _model_label(name): sum(
+                    tokens.total
+                    for key, tokens in usage.buckets.items()
+                    if _model_label(usage.bucket_models.get(key) or "") == name
+                )
+                for name in sorted({_model_label(model) for model in usage.bucket_models.values()})
+            }
+        click.echo(jsonlib.dumps(payload, indent=2))
+        return
+
+    if not usage:
+        ui.warn("no usage recorded for this conversation")
+        return
+
+    if sort_by == "cost" and not usage.priced:
+        raise UsageError("--sort cost needs a priced conversation; try --sort tokens")
+
+    title = ui.escape(item.title or "(untitled)")
+    ui.console.print(f"[{ui.ID_STYLE}]{item.id}[/]  [bold]{title}[/]")
+    status = item.display_status() or "-"
+    subtitle = Text(f"{status}", style=ui.status_style(status))
+    if item.model:
+        subtitle.append(f" · {ui.escape(item.model)}", style=ui.META_STYLE)
+    ui.console.print(subtitle)
+
+    tokens = usage.tokens
+    rate = usage.cache_hit_rate
+    lines = [
+        ("tokens", f"{abbr(tokens.input_tokens)} in · {abbr(tokens.completion)} out"),
+        (
+            "cache",
+            f"{abbr(tokens.cache_read)} read · {abbr(tokens.cache_write)} write"
+            + (f" · {rate * 100:.0f}% hit" if rate is not None else ""),
+        ),
+    ]
+    context = _context_line(usage)
+    if context is not None:
+        lines.append(("context", context))
+    money = usage.money()
+    note, phrase, ratio = _budget(usage)
+    if money is None:
+        cost = "unpriced (free model, or no published price)"
+    else:
+        cost = money
+    if note is not None:
+        cost += f"        {note}"
+    lines.append(("cost", cost))
+
+    ui.console.print()
+    for label, value in lines:
+        line = Text()
+        line.append(f"  {label:<9}", style="dim")
+        line.append(value, style="")
+        ui.console.print(line)
+
+    if meter and note is None:
+        ui.warn("--meter needs a budget on this conversation; none is recorded")
+    elif meter:
+        ui.console.print()
+        bar = Text("  budget   ", style="dim")
+        if ratio is None:
+            # No fraction to draw, and a bar of empty blocks would read as 0% used.
+            # The cap is the only fact here, so it is the only thing printed.
+            bar.append(phrase or "", style="")
+            ui.console.print(bar)
+        else:
+            spent = usage.cost or 0.0
+            filled = int(round(min(1.0, ratio) * 18))
+            bar.append("▇" * filled)
+            bar.append("░" * (18 - filled), style="dim")
+            # The same phrase the cost line carries, so the two cannot disagree.
+            bar.append(f"  ${spent:.4f} / ${usage.max_budget:.4f}   {phrase}")
+            ui.console.print(bar)
+
+    rows = _usage_breakdown(usage, group_by)
+    ui.console.print()
+    if not rows:
+        unavailable = _breakdown_unavailable(resolved.host.kind)
+        ui.console.print(f"[dim]  by {group_by} unavailable ({unavailable})[/]")
+        return
+    if sort_by == "cache":
+        rows.sort(key=lambda row: row[2].cache_read, reverse=True)
+    elif sort_by == "cost":
+        rows.sort(key=lambda row: row[3], reverse=True)
+    else:
+        rows.sort(key=lambda row: row[2].total, reverse=True)
+    total_rows = len(rows)
+    if top is not None:
+        rows = rows[:top]
+    # The key is what gets shortened; the parenthetical is the part that explains
+    # the row, so a long `profile:<name>` must not cost it.
+    label_width = min(
+        40, max(len(key) + len(f" ({note})" if note else "") for key, note, _, _ in rows)
+    )
+    head = Text()
+    head.append(f"  by {group_by}".ljust(label_width + 2), style="dim")
+    head.append(f"{'tokens':>9}   {'share':>5}", style="dim")
+    ui.console.print(head)
+    for key, note, row_tokens, _cost in rows:
+        share = row_tokens.total / tokens.total if tokens.total else 0.0
+        tail = f" ({note})" if note else ""
+        key_width = max(8, label_width - len(tail))
+        label = f"{truncate(key, key_width):<{key_width}}{tail}"
+        line = Text()
+        line.append(f"  {label:<{label_width}}")
+        line.append(f"{abbr(row_tokens.total):>9}")
+        line.append(f"   {share * 100:>4.1f}%", style="dim")
+        ui.console.print(line)
+    if top is not None and total_rows > len(rows):
+        ui.hint(f"showing {len(rows)} of {total_rows} rows — raise --top")
 
 
 @conv.command("logs")
@@ -1087,10 +1479,11 @@ def conv_logs(
 
     order = "TIMESTAMP" if from_start else "TIMESTAMP_DESC"
     resolved = load_resolved(host_arg)
+    wants_footer = _wants_footer(as_json=as_json, follow=follow)
     with targets.target_for(resolved.host) as target:
-        conversation_id = target.resolve_id(conversation_part)
         if selector:
-            _log_subagent(
+            conversation_id = target.resolve_id(conversation_part)
+            sub = _log_subagent(
                 target,
                 conversation_id,
                 selector,
@@ -1105,7 +1498,34 @@ def conv_logs(
                 from_start=from_start,
                 as_json=as_json,
             )
+            # The archive already carried this sub-agent's own state, so its
+            # footer costs nothing either.
+            if wants_footer and sub is not None:
+                _print_footer(_usage_footer(sub.usage))
             return
+        if wants_footer:
+            # The footer must never cost the view. Read the record for it, but a
+            # record read that fails (403, 404, 429, 5xx) drops the footer and lets
+            # the log print: `conv logs` only ever needed events, so it must not
+            # start failing on a read it added for a one-line summary.
+            try:
+                found = target.resolve_conversation(conversation_part)
+            except InvalidArgument:
+                raise  # a bad or ambiguous id is the user's, not the footer's
+            except TargetError as exc:
+                # Hold the reason; it is printed where the footer would have gone,
+                # after the events, so it cannot read as "the run failed".
+                missing = f"no usage footer: the conversation record could not be read ({exc})"
+                conversation_id = target.resolve_id(conversation_part)
+                footer = None
+            else:
+                missing = None
+                conversation_id = found.id
+                footer = _usage_footer(found.usage)
+        else:
+            conversation_id = target.resolve_id(conversation_part)
+            footer = None
+            missing = None
         pairs: list[tuple[dict, subagents.SubAgent]] = []
         if sub_agents:
             _subs, pairs = _subagent_pairs(target, conversation_id, start=start)
@@ -1130,6 +1550,7 @@ def conv_logs(
             click.echo(jsonlib.dumps(injected, indent=2))
         else:
             _print_events(injected, as_json=False, skip_deltas=not kinds)
+            _print_footer(footer, missing=missing)
         return
     if as_json:
         click.echo(jsonlib.dumps(matches, indent=2))
@@ -1137,6 +1558,7 @@ def conv_logs(
 
     if pairs and sub_agents == "merge":
         _print_merged(ordered, pairs, tools=tools, source=source_filter, kinds=kinds)
+        _print_footer(footer, missing=missing)
         return
 
     if raw:
@@ -1169,6 +1591,8 @@ def conv_logs(
             # is a lower bound and says so.
             count = f"{delegations}{'' if complete else '+'}"
             ui.hint(f"{count} sub-agent delegation(s) — oh conv subagents {conversation_id[:8]}")
+        # Last, so it reads as a footer: the numbers the whole view added up to.
+        _print_footer(footer, missing=missing)
 
     if not follow:
         return

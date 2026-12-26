@@ -61,14 +61,18 @@ oh conv list --status finished --ids   # ids only, one per line: feed a loop
 oh conv list --tree              # nest sub-conversations under the parent that launched them
 oh conv list --parent 68c7d7ad   # just the conversations that one launched
 oh conv list --roots             # only conversations nobody launched
+oh conv list --wide              # every column, token counts included
 oh conv find "squash all commits"   # which conversation was that?
 oh conv show 68c7d7ad            # short ids expand like git SHAs (and a trailing … is fine)
-oh conv logs 68c7d7ad --json     # raw events for scripts
+oh conv show 68c7d7ad --json     # ... including `usage`: tokens, cache, price when priced
+oh conv usage 68c7d7ad          # where the tokens went: agent, sub-agents, condenser
+oh conv logs 68c7d7ad            # ends with what it cost: tokens, cache, price when priced
+oh conv logs 68c7d7ad --json     # raw events for scripts (no footer, nothing extra read)
 oh conv logs 68c7d7ad --tool terminal -xx   # the shell session, every line of output
 oh conv logs 68c7d7ad --kind ActionEvent,ObservationEvent -x   # just the steps, no chatter
 oh conv logs 68c7d7ad --source agent --kind MessageEvent -x   # just what the model said and did
 oh conv logs 68c7d7ad -f         # keep the view, print new steps as they arrive (full output)
-oh conv subagents 68c7d7ad       # sub-agents the agent delegated to, with their ids
+oh conv subagents 68c7d7ad       # sub-agents the agent delegated to, with tokens and their ids
 oh conv logs 68c7d7ad/3f2a       # one sub-agent's own timeline
 oh conv logs 68c7d7ad --sub-agents          # fold each sub-agent into one line at its step
 oh conv logs 68c7d7ad --sub-agents -x       # ... and open them in place
@@ -117,6 +121,17 @@ oh conv find "PROJ-1234" --json | jq -r '.matches[].conversation.id'
 # one row per conversation: id, title, status (`.conversations` carries the rows,
 # with `total`/`truncated` alongside so a script can see it was cut short)
 oh conv list --json --limit 1000 | jq -r '.conversations[] | [.id, .status, .title] | @tsv'
+```
+
+```bash
+# tokens per conversation, biggest first; unpriced models show as such, not $0.00
+oh conv list --json --limit 200 \
+  | jq -r '.conversations[] | select(.usage) | [
+      .usage.tokens.total,
+      .id,
+      (.usage.cache_hit_rate // 0),
+      (.usage.cost.amount // "unpriced")] | @tsv' \
+  | sort -rn | head -10
 ```
 
 `--ids` is the same list without `jq`: one id per line, nothing else on stdout.

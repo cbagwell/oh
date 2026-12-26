@@ -22,12 +22,16 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from .errors import InvalidArgument, NotFound, TargetError
+from .usage import Usage, usage_of
 
 #: Directory under the conversation store that holds the sub-agent conversations.
 SUBAGENTS_DIR = "subagents"
 
 #: Prefix of the per-event files inside a sub-agent's `events/` directory.
 EVENT_PREFIX = "event-"
+
+#: The state file beside `events/`, which is where a sub-agent's own usage lives.
+STATE_FILE = "base_state.json"
 
 #: A sub-agent id is a UUID hex, like a conversation id.
 FULL_ID_LENGTH = 32
@@ -44,6 +48,10 @@ class SubAgent:
     name: str | None = None
     #: The `task` action this sub-agent was matched to, when the prompts line up.
     action_id: str | None = None
+    #: What this sub-agent consumed, from its own saved state. None when the
+    #: archive carries no readable `base_state.json` (an old one, or a task that
+    #: never wrote state) — which the row says, rather than showing 0.
+    usage: Usage | None = None
 
     @property
     def count(self) -> int:
@@ -86,17 +94,27 @@ def parse_archive(data: bytes, root: str) -> list[SubAgent]:
     """
     found: dict[str, SubAgent] = {}
     order: dict[str, list[tuple[int, dict]]] = {}
+    states: dict[str, bytes] = {}
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             for member in tar.getmembers():
                 if not member.isfile():
                     continue
                 parts = PurePosixPath(member.name).parts
+                if not parts or parts[0] != root:
+                    continue
+                filename = parts[-1]
+                # `subagents/<id>/base_state.json` in the whole tree, and
+                # `<id>/base_state.json` when one sub-agent's directory was archived.
+                if filename == STATE_FILE and len(parts) in (2, 3):
+                    payload = tar.extractfile(member)
+                    if payload is not None:
+                        states[parts[-2]] = payload.read()
+                    continue
                 # `subagents/<id>/events/<file>` for the whole tree, and
                 # `<id>/events/<file>` when one sub-agent's own directory was archived.
                 if len(parts) not in (3, 4) or parts[0] != root:
                     continue
-                filename = parts[-1]
                 if parts[-2] != "events" or not _is_event_file(filename):
                     continue
                 sub_id = parts[-3]
@@ -117,6 +135,21 @@ def parse_archive(data: bytes, root: str) -> list[SubAgent]:
     for sub_id, entries in order.items():
         entries.sort(key=lambda item: item[0])
         found[sub_id].events = [event for _, event in entries]
+    # Usage binds to a sub-agent that has events: a directory holding only state is
+    # a delegation that died before writing one, which the listing already omits.
+    for sub_id, payload in states.items():
+        sub = found.get(sub_id)
+        if sub is None or not sub.events:
+            continue
+        try:
+            state = json.loads(payload)
+            if isinstance(state, dict):
+                sub.usage = usage_of(state)
+        except (ValueError, TypeError):
+            # A state file is server data: unreadable JSON, or a field holding
+            # something a reader cannot coerce, leaves the row without usage
+            # rather than ending the listing in a traceback.
+            sub.usage = None
     return sorted(found.values(), key=lambda sub: (sub.first, sub.id))
 
 

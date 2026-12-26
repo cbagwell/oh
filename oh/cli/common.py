@@ -219,8 +219,16 @@ def conversation_json(item: targets.Conversation, kind: str) -> dict:
     local conversations never have `repo`, `branch`, `trigger` or a sandbox, and
     cloud conversations never have a `workspace`. `kind` is what separates such
     a null from a value the plane can have but this conversation has not set.
+
+    `usage` is appended last, and only when the record carries it: it is the one
+    field whose absence is normal (an older conversation, a cloud row the webhook
+    has not synced), and printing `null` there would read as "spent nothing".
     """
-    return {"kind": kind, **item.as_dict()}
+    data = {"kind": kind, **item.as_dict()}
+    usage = item.usage
+    if usage:
+        data["usage"] = usage.as_dict()
+    return data
 
 
 def print_ambiguous(exc: targets.AmbiguousId) -> None:

@@ -239,10 +239,19 @@ class Target:
 
     def resolve_id(self, value: str, max_scan: int = 500) -> str:
         """Expand a short id prefix to a full id, like git does with SHAs."""
+        return self._resolve(value, max_scan)[0]
+
+    def _resolve(self, value: str, max_scan: int) -> tuple[str, Conversation | None]:
+        """The id `value` names, plus the record when the scan that found it has it.
+
+        A prefix is expanded by scanning the catalog, which returns whole rows, so
+        the record comes back for nothing. A full id short-circuits without any
+        request, and the caller has to read it if it needs the record.
+        """
         candidate = clean_id(value)
         ensure_id(candidate)
         if len(candidate) >= FULL_ID_LENGTH:
-            return candidate
+            return candidate, None
         if len(candidate) < MIN_PREFIX:
             raise InvalidArgument(
                 f"prefix {candidate!r} is too short; use at least {MIN_PREFIX} characters "
@@ -256,7 +265,7 @@ class Target:
             candidate, max_scan, self._server_params(Filters(with_children=True))
         )
         if len(matches) == 1:
-            return matches[0].id
+            return matches[0].id, matches[0]
         if not matches:
             # A cloud sandbox id is a plausible-looking prefix that matches
             # nothing; say where it belongs rather than "no such conversation".
@@ -280,6 +289,16 @@ class Target:
     def conversation(self, value: str) -> Conversation:
         """One conversation by id or prefix (see `resolve_id` for the sandbox hint)."""
         return self.get(self.resolve_id(value))
+
+    def resolve_conversation(self, value: str, max_scan: int = 500) -> Conversation:
+        """The record `value` names, reusing the prefix scan when it already has it.
+
+        `conv logs` reads this for its usage footer: a short id arrives with the
+        scan that expanded it, so the footer costs nothing, while a full id has to
+        be read because the record is the only place usage lives.
+        """
+        found_id, record = self._resolve(value, max_scan)
+        return record if record is not None else self.get(found_id)
 
     def get(self, conversation_id: str) -> Conversation:
         raise NotImplementedError
