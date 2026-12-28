@@ -33,6 +33,7 @@ oh auth status                         # every host, checked live
 oh auth switch acme                    # move the current host
 oh auth refresh                        # renew the current host's token in place
 oh auth refresh cloud --no-prune       # ...keeping the expired key it replaced
+oh auth refresh cloud --api-key-stdin < key.txt   # install a long-lived key from a file
 ```
 
 Hosts are named entries in `~/.config/oh/config.yml` (`0600`), with a `kind`
@@ -101,6 +102,8 @@ oh sandbox list                  # cloud sandboxes, with warm/cold
 oh sandbox stop <id>             # the same pod pause as `oh conv stop`, addressed by sandbox id
 oh secret list | set NAME --value-stdin | unset NAME
 oh key list | create NAME | delete ID   # cloud *access* keys, not LLM keys
+oh key create laptop --expire 1y        # a calendar year (12 months), from now (UTC)
+oh key create deploy --expires-at 2027-01-31T00:00:00Z   # an absolute expiry
 oh key list --status expired            # active, pending or expired, as the UI shows it
 oh key list --status expired --ids      # one id per line, for a loop
 oh key list --status expired --ids | xargs oh key delete --yes   # the cleanup loop

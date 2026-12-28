@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .base import Target
@@ -29,6 +30,11 @@ def cloud_status(item: dict) -> str | None:
     "paused", which in this CLI means a paused agent loop.
     """
     return item.get("execution_status") or None
+
+
+def _iso_utc(value: datetime) -> str:
+    """An aware datetime as the UTC instant the app server expects (`...Z`)."""
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 class CloudTarget(Target):
@@ -478,8 +484,12 @@ class CloudTarget(Target):
                 return item
         return None
 
-    def create_api_key(self, name: str) -> dict:
-        return self._request("POST", "/api/keys", json_body={"name": name}).json() or {}
+    def create_api_key(self, name: str, *, expires_at: datetime | None = None) -> dict:
+        """Create a key; an omitted expiry means the server stores none (never expires)."""
+        body: dict = {"name": name}
+        if expires_at is not None:
+            body["expires_at"] = _iso_utc(expires_at)
+        return self._request("POST", "/api/keys", json_body=body).json() or {}
 
     def delete_api_key(self, key_id: int | str) -> None:
         self._request("DELETE", f"/api/keys/{key_id}")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -3566,6 +3567,317 @@ def test_key_delete_warns_before_removing_the_credential_in_use(tmp_path, monkey
     assert "logs `oh` out of this host" in result.output
 
 
+# -- key create ------------------------------------------------------------
+
+CREATED_KEY = {
+    "id": 160001,
+    "name": "laptop",
+    "created_at": "2026-12-28T13:00:00Z",
+    "last_used_at": None,
+    "not_before": None,
+    "expires_at": "2027-12-28T13:00:00Z",
+    "org_id": None,
+    "key": "oh_secret_value",
+}
+
+
+def _key_create_cloud(tmp_path, monkeypatch, *, response=None, error=None):
+    """A cloud host whose `key create` is a fake; returns the calls it recorded.
+
+    The fake echoes back the expiry it was handed, the way the app server does;
+    `response=` replaces that to model a server that stored something else.
+    """
+    _write_host(
+        tmp_path, monkeypatch, name="cloud", kind="cloud", host="https://cloud.test", api_key="k"
+    )
+    seen = {"calls": []}
+
+    class FakeCloud(targets_mod.CloudTarget):
+        def create_api_key(self, name, *, expires_at=None):
+            seen["calls"].append({"name": name, "expires_at": expires_at})
+            if error is not None:
+                raise targets_mod.TargetError(error)
+            if response is not None:
+                return dict(response)
+            payload = dict(CREATED_KEY)
+            if expires_at is not None:
+                # The server stores naive UTC and hands the instant back; mirror that.
+                payload["expires_at"] = (
+                    expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                )
+            return payload
+
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeCloud(host))
+    return seen
+
+
+def test_key_create_without_an_expiry_asks_for_none(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["calls"] == [{"name": "laptop", "expires_at": None}]
+    assert "oh_secret_value" in result.stdout
+    assert "expires: 2027-12-28 13:00" in result.output
+
+
+def test_key_create_expire_counts_from_now(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+    before = datetime.now(timezone.utc)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--expire", "30d"])
+
+    assert result.exit_code == 0, result.output
+    expires_at = seen["calls"][0]["expires_at"]
+    assert expires_at.tzinfo is not None
+    assert abs((expires_at - (before + timedelta(days=30))).total_seconds()) < 120
+    assert "(in 30d)" in result.output
+
+
+def test_key_create_expires_at_takes_an_instant_in_any_offset(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main, ["key", "create", "laptop", "--expires-at", "2027-02-01T02:00:00+02:00"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["calls"][0]["expires_at"] == datetime(2027, 2, 1, 0, 0, tzinfo=timezone.utc)
+    assert "expires: 2027-02-01 00:00" in result.output
+
+
+def test_key_create_expires_at_reads_a_bare_date_as_utc(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--expires-at", "2027-02-01"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["calls"][0]["expires_at"] == datetime(2027, 2, 1, tzinfo=timezone.utc)
+
+
+def test_key_create_refuses_both_expiry_flags(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main,
+        ["key", "create", "laptop", "--expire", "30d", "--expires-at", "2027-02-01T00:00:00Z"],
+    )
+
+    assert result.exit_code == 2
+    assert "pass only one of --expire, --expires-at" in result.output
+    assert seen["calls"] == []
+
+
+@pytest.mark.parametrize("bad", ["next-week", "30", "30days", "1.5h", "1y2m", "90s"])
+def test_key_create_refuses_a_malformed_duration(tmp_path, monkeypatch, bad):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--expire", bad])
+
+    assert result.exit_code == 2
+    assert "cannot parse --expire" in result.output
+    assert seen["calls"] == []
+
+
+def test_key_create_refuses_a_zero_duration(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    for unit in ("0d", "0m"):
+        result = CliRunner().invoke(main, ["key", "create", "laptop", "--expire", unit])
+
+        assert result.exit_code == 2, result.output
+        assert "not in the future" in result.output
+
+    assert seen["calls"] == []
+
+
+def test_key_create_refuses_a_past_instant(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main, ["key", "create", "laptop", "--expires-at", "2020-01-01T00:00:00Z"]
+    )
+
+    assert result.exit_code == 2
+    assert "not in the future" in result.output
+    assert seen["calls"] == []
+
+
+def test_key_create_refuses_an_unparseable_instant(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main, ["key", "create", "laptop", "--expires-at", "2027-13-01T00:00:00Z"]
+    )
+
+    assert result.exit_code == 2
+    assert "cannot parse --expires-at" in result.output
+    assert seen["calls"] == []
+
+
+def test_key_create_says_never_when_the_server_stored_no_expiry(tmp_path, monkeypatch):
+    _key_create_cloud(tmp_path, monkeypatch, response={**CREATED_KEY, "expires_at": None})
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop"])
+
+    assert result.exit_code == 0, result.output
+    assert "expires: never" in result.output
+
+
+def test_key_create_warns_when_the_server_overrode_the_expiry(tmp_path, monkeypatch):
+    """The response is the record: a different expiry must not pass silently."""
+    _key_create_cloud(
+        tmp_path, monkeypatch, response={**CREATED_KEY, "expires_at": "2027-01-04T13:00:00Z"}
+    )
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--expire", "30d"])
+
+    assert result.exit_code == 0, result.output
+    assert "2027-01-04 13:00" in result.output
+    assert "rather than the requested" in result.output
+    assert "(in 30d)" not in result.output, "the duration must not contradict the instant shown"
+
+
+def test_key_create_warns_when_the_server_dropped_the_expiry(tmp_path, monkeypatch):
+    _key_create_cloud(tmp_path, monkeypatch, response={**CREATED_KEY, "expires_at": None})
+
+    result = CliRunner().invoke(
+        main, ["key", "create", "laptop", "--expires-at", "2027-02-01T00:00:00Z"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "the server stored no expiry" in result.output
+
+
+def test_key_create_json_carries_the_server_expiry(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--expire", "30d", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["key"] == "oh_secret_value"
+    assert payload["expires_at"] == seen["calls"][0]["expires_at"].isoformat().replace(
+        "+00:00", "Z"
+    )
+
+
+def test_key_create_json_keeps_an_override_warning_off_stdout(tmp_path, monkeypatch):
+    _key_create_cloud(
+        tmp_path, monkeypatch, response={**CREATED_KEY, "expires_at": "2027-01-04T13:00:00Z"}
+    )
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--expire", "30d", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["expires_at"] == "2027-01-04T13:00:00Z"
+    assert "rather than the requested" in result.stderr
+
+
+def test_key_create_puts_the_expiry_on_the_wire(tmp_path, monkeypatch):
+    """Through the real CloudTarget and transport: the body the server receives."""
+    import httpx
+
+    _write_host(
+        tmp_path, monkeypatch, name="cloud", kind="cloud", host="https://cloud.test", api_key="k"
+    )
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.read() or b"{}"))
+        return httpx.Response(200, json=dict(CREATED_KEY))
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        targets_mod,
+        "target_for",
+        lambda host, client_=None: targets_mod.CloudTarget(host, client),
+    )
+
+    result = CliRunner().invoke(
+        main, ["key", "create", "laptop", "--expires-at", "2027-12-28T13:00:00Z"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == [{"name": "laptop", "expires_at": "2027-12-28T13:00:00Z"}]
+
+
+def test_key_create_surfaces_a_server_refusal(tmp_path, monkeypatch):
+    detail = (
+        "/api/keys returned 422: [{'type': 'value_error', 'loc': ['body', 'expires_at'], "
+        "'msg': 'Value error, Expiration date cannot be in the past'}]"
+    )
+    seen = _key_create_cloud(tmp_path, monkeypatch, error=detail)
+
+    result = CliRunner().invoke(
+        main, ["key", "create", "laptop", "--expires-at", "2027-02-01T00:00:00Z"]
+    )
+
+    assert result.exit_code == 1
+    assert "Expiration date cannot be in the past" in result.output
+    assert "422" in result.output
+    assert len(seen["calls"]) == 1
+
+
+def test_key_create_help_states_the_units_and_the_utc_rule():
+    result = CliRunner().invoke(main, ["key", "create", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "--expire" in result.output
+    assert "--expires-at" in result.output
+    assert "read as UTC" in result.output
+    assert "never expires" in result.output
+    flat = " ".join(result.output.split())
+    assert "h hours, d days, w weeks, m calendar months" in flat
+    assert "y calendar years (12 months)" in flat
+    assert "90m" not in flat and "minute" not in flat.lower(), "m is months now, not minutes"
+
+
+def test_parse_expiry_m_is_a_calendar_month():
+    from datetime import datetime, timedelta, timezone
+
+    from oh.cli.resources import _add_months, parse_expiry
+
+    # Jan 31 + 1m is Feb 28 (Feb 29 in a leap year): clamped, not 30 days, not Mar 3.
+    assert _add_months(datetime(2026, 1, 31, 12, tzinfo=timezone.utc), 1) == datetime(
+        2026, 2, 28, 12, tzinfo=timezone.utc
+    )
+    assert _add_months(datetime(2028, 1, 31, 12, tzinfo=timezone.utc), 1) == datetime(
+        2028, 2, 29, 12, tzinfo=timezone.utc
+    )
+    # y is exactly twelve months, so a leap day clamps rather than rolling over.
+    assert _add_months(datetime(2028, 2, 29, 12, tzinfo=timezone.utc), 12) == datetime(
+        2029, 2, 28, 12, tzinfo=timezone.utc
+    )
+
+    now = datetime.now(timezone.utc)
+    assert parse_expiry("1m") > now + timedelta(days=27), "m must mean months, not minutes"
+    assert parse_expiry("1y") > now + timedelta(days=360)
+
+
+def test_parse_expiry_accepts_hours_days_and_weeks():
+    from datetime import datetime, timedelta, timezone
+
+    from oh.cli.resources import parse_expiry
+
+    now = datetime.now(timezone.utc)
+    for text, delta in (
+        ("12h", timedelta(hours=12)),
+        ("30d", timedelta(days=30)),
+        ("2w", timedelta(weeks=2)),
+    ):
+        got = parse_expiry(text)
+        assert got.tzinfo is not None
+        assert abs((got - (now + delta)).total_seconds()) < 120
+
+
 # -- auth refresh ----------------------------------------------------------
 
 NEW_KEY = {
@@ -3601,7 +3913,7 @@ def _refresh_harness(
     _write_host(tmp_path, monkeypatch, **kwargs)
     original_id = cfglib.load().get("cloud").id
 
-    seen = {"deleted": [], "probes": 0, "device_calls": 0}
+    seen = {"deleted": [], "probes": 0, "device_calls": 0, "verified": []}
 
     class FakeCloud(targets_mod.CloudTarget):
         def api_keys(self):
@@ -3626,6 +3938,7 @@ def _refresh_harness(
         return "new-token"
 
     def fake_verify(host, key=None, **kwargs):
+        seen["verified"].append(key)
         if verify_raises is not None:
             raise verify_raises
         return {"kind": "cloud", "user": {"email": "chris@example.com"}, "is_saas": True}
@@ -3778,6 +4091,7 @@ def test_auth_refresh_names_the_current_host_when_none_is_given(tmp_path, monkey
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     assert payload["name"] == "cloud"
+    assert payload["auth"] == "device", "no key was supplied, so the device flow ran"
     assert payload["key_id"] == 153023
     assert payload["removed_key"]["id"] == 150071
     assert payload["kept_key"] is None
@@ -3802,6 +4116,187 @@ def test_auth_refresh_survives_a_key_listing_failure(tmp_path, monkeypatch):
     assert "Refreshed cloud" in result.output
     assert cfglib.load().get("cloud").api_key == "new-token"
     assert "could not retire key 150071" in result.output
+
+
+MANUAL_KEY = "ent_0123456789abcdef0123456789abcdef"
+
+
+def test_auth_refresh_installs_a_supplied_key(tmp_path, monkeypatch):
+    """A long-lived key made by hand replaces the device flow entirely."""
+    from oh import config as cfglib
+
+    seen = _refresh_harness(
+        tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY], current_ids=[153023]
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh", "--api-key", MANUAL_KEY])
+
+    assert result.exit_code == 0, result.output
+    assert seen["device_calls"] == 0, "the device flow must not run"
+    assert seen["verified"] == [MANUAL_KEY], "the supplied key is what gets verified"
+    host = cfglib.load().get("cloud")
+    assert host.api_key == MANUAL_KEY
+    assert host.auth_method == "api_key"
+    assert host.key_id == 153023, "its id is learned from the host, for the next refresh"
+    assert host.connection_revision == 1
+    assert host.id == seen["original_id"]
+    assert seen["deleted"] == [150071], "the retire rule is unchanged"
+    assert "replaced with the supplied API key" in result.output
+    assert "removed expired key 150071" in result.output
+
+
+def test_auth_refresh_reads_the_supplied_key_from_stdin(tmp_path, monkeypatch):
+    from oh import config as cfglib
+
+    _refresh_harness(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY], current_ids=[153023])
+
+    result = CliRunner().invoke(
+        main, ["auth", "refresh", "--api-key-stdin"], input=MANUAL_KEY + "\n"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert cfglib.load().get("cloud").api_key == MANUAL_KEY, "the newline is stripped"
+
+
+def test_auth_refresh_stdin_refuses_a_second_line(tmp_path, monkeypatch):
+    """`--api-key-stdin` promises one line, so two must not be merged or ignored."""
+    from oh import config as cfglib
+
+    seen = _refresh_harness(tmp_path, monkeypatch, keys=[EXPIRED_KEY], current_ids=[150071])
+
+    result = CliRunner().invoke(
+        main, ["auth", "refresh", "--api-key-stdin"], input="first-key\nsecond-key\n"
+    )
+
+    assert result.exit_code == 2
+    assert "reads exactly one line" in result.output
+    assert "first-key" not in result.output and "second-key" not in result.output
+    assert seen["verified"] == [], "nothing is verified"
+    assert seen["device_calls"] == 0
+    assert cfglib.load().get("cloud").api_key == "old-token", "nothing is written"
+
+
+def test_auth_refresh_refuses_both_key_flags(tmp_path, monkeypatch):
+    from oh import config as cfglib
+
+    seen = _refresh_harness(tmp_path, monkeypatch, keys=[EXPIRED_KEY], current_ids=[150071])
+
+    result = CliRunner().invoke(
+        main, ["auth", "refresh", "--api-key", MANUAL_KEY, "--api-key-stdin"], input="other\n"
+    )
+
+    assert result.exit_code == 2
+    assert "only one of --api-key, --api-key-stdin" in result.output
+    assert seen["verified"] == [] and seen["device_calls"] == 0
+    assert cfglib.load().get("cloud").api_key == "old-token"
+
+
+@pytest.mark.parametrize(
+    ("argv", "stdin"),
+    [
+        (["--api-key", ""], None),
+        (["--api-key", "  "], None),
+        (["--api-key-stdin"], ""),
+        (["--api-key-stdin"], " \n"),
+    ],
+)
+def test_auth_refresh_refuses_an_empty_key(tmp_path, monkeypatch, argv, stdin):
+    from oh import config as cfglib
+
+    seen = _refresh_harness(tmp_path, monkeypatch, keys=[EXPIRED_KEY], current_ids=[150071])
+
+    result = CliRunner().invoke(main, ["auth", "refresh", *argv], input=stdin)
+
+    assert result.exit_code == 2
+    assert "was empty" in result.output
+    assert seen["verified"] == []
+    assert cfglib.load().get("cloud").api_key == "old-token"
+
+
+def test_auth_refresh_leaves_the_config_alone_when_the_key_is_rejected(tmp_path, monkeypatch):
+    from oh import auth as authlib
+    from oh import config as cfglib
+
+    seen = _refresh_harness(
+        tmp_path,
+        monkeypatch,
+        keys=[EXPIRED_KEY],
+        current_ids=[150071],
+        verify_raises=authlib.AuthError("cloud key rejected by https://cloud.test"),
+    )
+
+    result = CliRunner().invoke(main, ["auth", "refresh", "--api-key", MANUAL_KEY])
+
+    assert result.exit_code == 4
+    assert "rejected" in result.output, "the server's reason is surfaced"
+    host = cfglib.load().get("cloud")
+    assert host.api_key == "old-token"
+    assert host.key_id == 150071
+    assert host.connection_revision == 0
+    assert seen["deleted"] == []
+
+
+def test_auth_refresh_json_reports_a_supplied_key_install(tmp_path, monkeypatch):
+    from oh import config as cfglib
+
+    _refresh_harness(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY], current_ids=[153023])
+
+    result = CliRunner().invoke(
+        main, ["auth", "refresh", "--json", "--api-key-stdin"], input=MANUAL_KEY + "\n"
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["name"] == "cloud"
+    assert payload["host"] == "https://cloud.test"
+    assert payload["auth"] == "api_key", "how the credential was replaced"
+    assert payload["key_id"] == 153023
+    assert payload["connection_revision"] == 1
+    assert payload["removed_key"]["id"] == 150071
+    assert payload["kept_key"] is None
+    assert payload["config"] == str(cfglib.config_path())
+
+
+def test_auth_refresh_never_prints_a_supplied_key(tmp_path, monkeypatch):
+    """A key on the command line is still a credential: no surface echoes it."""
+    from oh import auth as authlib
+    from oh import config as cfglib
+
+    secret = "ent-hyg1ene-0123456789abcdef0123456789"
+    _refresh_harness(tmp_path, monkeypatch, keys=[EXPIRED_KEY, LIVE_KEY], current_ids=[153023])
+
+    installed = CliRunner().invoke(
+        main, ["auth", "refresh", "--api-key-stdin"], input=secret + "\n"
+    )
+
+    assert installed.exit_code == 0, installed.output
+    assert installed.exception is None
+    assert secret not in installed.stdout and secret not in installed.stderr
+    path = cfglib.config_path()
+    assert oct(path.stat().st_mode & 0o777) == "0o600", "the config holding it stays private"
+
+    # A rejected key changes nothing, so it reaches neither the output nor disk.
+    _refresh_harness(
+        tmp_path,
+        monkeypatch,
+        keys=[EXPIRED_KEY],
+        current_ids=[150071],
+        verify_raises=authlib.AuthError("cloud key rejected by https://cloud.test"),
+    )
+    rejected = CliRunner().invoke(main, ["auth", "refresh", "--api-key-stdin"], input=secret + "\n")
+
+    assert rejected.exit_code == 4
+    assert secret not in rejected.stdout and secret not in rejected.stderr
+    assert secret not in path.read_text()
+
+
+def test_auth_refresh_help_prefers_the_stdin_flag():
+    result = CliRunner().invoke(main, ["auth", "refresh", "--help"])
+
+    assert result.exit_code == 0
+    flat = " ".join(result.output.split())
+    assert "--api-key-stdin" in flat
+    assert "prefer --api-key-stdin" in flat, "--api-key lands in shell history and the process list"
 
 
 def test_auth_login_suggests_refresh_for_an_existing_host(tmp_path, monkeypatch):

@@ -82,6 +82,37 @@ def test_cloud_api_keys_crud():
     assert ("DELETE", "/api/keys/2") in seen
 
 
+def test_cloud_create_api_key_sends_only_the_name_by_default():
+    """No expiry asked for means no `expires_at` in the body, exactly as before."""
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.read()))
+        return httpx.Response(200, json={"id": 2, "name": "new", "key": "oh_secret"})
+
+    with make_client(handler) as client:
+        CloudTarget(cloud_host(), client).create_api_key("new")
+
+    assert seen == [{"name": "new"}]
+
+
+def test_cloud_create_api_key_sends_the_expiry_as_a_utc_instant():
+    from datetime import datetime, timedelta, timezone
+
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.read()))
+        return httpx.Response(200, json={"id": 2, "name": "new", "key": "oh_secret"})
+
+    with make_client(handler) as client:
+        CloudTarget(cloud_host(), client).create_api_key(
+            "new", expires_at=datetime(2027, 1, 31, 2, 0, tzinfo=timezone(timedelta(hours=2)))
+        )
+
+    assert seen == [{"name": "new", "expires_at": "2027-01-31T00:00:00Z"}]
+
+
 def test_llm_key_endpoints():
     seen = []
 
