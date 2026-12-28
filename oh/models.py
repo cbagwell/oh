@@ -250,6 +250,58 @@ def is_automation_conversation(conversation: Conversation) -> bool:
 # The states the cloud UI gives an API key, in its precedence order.
 API_KEY_STATUSES = ("active", "pending", "expired")
 
+#: The `token_role` values the app server defines for an API key, in the order the
+#: console lists them: most restrictive first, `full_access` last.
+API_KEY_LEVELS = (
+    "read_only",
+    "agent_runner",
+    "automation_builder",
+    "org_auditor",
+    "org_admin",
+    "provisioner",
+    "full_access",
+)
+
+#: The org-role permission behind each level an *org role* can answer for, in the
+#: console's order. `provisioner` is absent: no org-role permission gates it.
+API_KEY_LEVEL_ORG_ROLE_PERMISSIONS = {
+    "org_auditor": "view_org_conversations",
+    "org_admin": "edit_org_settings",
+}
+
+#: The subset of those that `oh` enforces **locally**, before creating anything.
+#: Only `org_admin` qualifies: `edit_org_settings` is in no super role, so
+#: `/users/me`'s org-role answer is the whole truth. `org_auditor` is deliberately
+#: excluded because a superadmin also gets `view_org_conversations` from
+#: `SUPER_ADMIN_DASHBOARD_PERMISSIONS` while `ENABLE_SUPER_ADMIN` is on
+#: (`server/auth/authorization.py:338-343`), and `/users/me` reports org-role
+#: permissions only — gating it would refuse the level for super-admins who hold
+#: it. `provisioner` is excluded for the same reason (`create_organization` lives
+#: in `SUPER_ROLE_PERMISSIONS`). The console can show both because it reads the
+#: org-scoped `/organizations/{id}/me`, whose permissions union the super role
+#: (`server/routes/org_models.py:715-722`); `oh` lets the server answer instead.
+API_KEY_LEVEL_ORG_ROLE_GATES = ("org_admin",)
+
+
+def api_key_levels_available(permissions: list[str] | None) -> list[str]:
+    """What an org-role permission set offers, in the console's order.
+
+    Three levels are always offered, the org-role-gated ones follow in the
+    console's order, and `full_access` closes the list. This is the *org-role*
+    view only: callers must gate on :data:`API_KEY_LEVEL_ORG_ROLE_GATES` and pass
+    everything else through, because a super role can hold what `org_auditor` and
+    `provisioner` need and `/users/me` reports none of it. `None` (permissions
+    unreadable) yields every level: refusing on no information is worse than a
+    server refusal with its own reason.
+    """
+    if permissions is None:
+        return list(API_KEY_LEVELS)
+    held = set(permissions)
+    levels = ["read_only", "agent_runner", "automation_builder"]
+    levels += [level for level, need in API_KEY_LEVEL_ORG_ROLE_PERMISSIONS.items() if need in held]
+    levels.append("full_access")
+    return levels
+
 
 def api_key_status(record: dict, now: datetime | None = None) -> str:
     """An API key's state, derived exactly as the cloud UI derives it.

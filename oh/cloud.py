@@ -484,12 +484,57 @@ class CloudTarget(Target):
                 return item
         return None
 
-    def create_api_key(self, name: str, *, expires_at: datetime | None = None) -> dict:
-        """Create a key; an omitted expiry means the server stores none (never expires)."""
+    def create_api_key(
+        self,
+        name: str,
+        *,
+        expires_at: datetime | None = None,
+        token_role: str | None = None,
+    ) -> dict:
+        """Create a key; an omitted expiry means the server stores none (never expires).
+
+        `token_role` is the key's access level. Omitted, the field is not sent at
+        all, so the server's own default stands — exactly the request `oh` made
+        before the flag existed.
+        """
         body: dict = {"name": name}
         if expires_at is not None:
             body["expires_at"] = _iso_utc(expires_at)
+        if token_role is not None:
+            body["token_role"] = token_role
         return self._request("POST", "/api/keys", json_body=body).json() or {}
+
+    def my_permissions(self) -> list[str] | None:
+        """The account's *org-role* permissions in the effective org, or None.
+
+        `/users/me` reports the role's permissions inside the organization. It does
+        **not** include instance-level ("super") permissions: the console reads the
+        org-scoped `/organizations/{id}/me` for those, and `oh` deliberately does
+        not — a level gated by a super role is passed through to the server instead
+        of being judged here. Best effort: an older server may not send the field,
+        and a listing must not fail because a hint could not be computed.
+        """
+        try:
+            payload = self._get("/api/v1/users/me").json()
+        except TargetError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        permissions = payload.get("permissions")
+        return [str(item) for item in permissions] if isinstance(permissions, list) else None
+
+    def organization_names(self) -> dict[str, str]:
+        """Organization id -> name, best effort; an unreadable list yields `{}`."""
+        try:
+            payload = self._get("/api/organizations").json()
+        except TargetError:
+            return {}
+        items = payload.get("items") if isinstance(payload, dict) else None
+        return {
+            str(org["id"]): str(org.get("name") or org["id"])
+            for org in items or []
+            if isinstance(org, dict) and org.get("id")
+        }
 
     def delete_api_key(self, key_id: int | str) -> None:
         self._request("DELETE", f"/api/keys/{key_id}")

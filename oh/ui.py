@@ -30,6 +30,9 @@ THEME = Theme(
 # recedes into grey. Timestamps use the same 256-colour grey (242) gh does.
 ID_STYLE = "cyan"
 META_STYLE = "grey42"
+#: Data that is not what the reader probably assumes, e.g. an API key with no org
+#: binding (it follows the account's current organization rather than being pinned).
+ATTENTION_STYLE = "yellow"
 
 STATUS_STYLES = {
     "running": "green",

@@ -3413,16 +3413,21 @@ LIVE_KEY = {
 }
 
 
-def _key_cloud(tmp_path, monkeypatch, *, keys=None, current=153023, failures=()):
+def _key_cloud(tmp_path, monkeypatch, *, keys=None, current=153023, failures=(), org_names=None):
     """A cloud host whose key endpoints are fakes; returns what was deleted."""
     _write_host(
         tmp_path, monkeypatch, name="cloud", kind="cloud", host="https://cloud.test", api_key="k"
     )
-    seen = {"deleted": []}
+    seen = {"deleted": [], "org_calls": 0}
+    names = dict(org_names or {})
 
     class FakeCloud(targets_mod.CloudTarget):
         def api_keys(self):
             return [dict(item) for item in keys if item.get("id") not in seen["deleted"]]
+
+        def organization_names(self):
+            seen["org_calls"] += 1
+            return dict(names)
 
         def current_api_key(self):
             return {"id": current} if current is not None else None
@@ -3447,6 +3452,185 @@ def test_key_list_shows_the_status_and_expiry(tmp_path, monkeypatch):
     assert "expired" in result.output
     assert "active" in result.output
     assert "2026-12-24 03:40" in result.output
+
+
+ORG_ID = "68c21495-c65d-40b3-b546-4ad55d752e20"
+ORG_OTHER = "11111111-2222-3333-4444-555555555555"
+
+BOUND_KEY = {
+    "id": 160123,
+    "name": "laptop",
+    "created_at": "2026-12-24T22:28:25Z",
+    "expires_at": "2027-12-24T22:28:25Z",
+    "not_before": None,
+    "org_id": ORG_ID,
+    "token_role": "agent_runner",
+}
+UNBOUND_KEY = {
+    "id": 160124,
+    "name": "ci",
+    "created_at": "2026-12-25T10:00:00Z",
+    "expires_at": None,
+    "not_before": None,
+    "org_id": None,
+    "token_role": "full_access",
+}
+FOREIGN_KEY = {
+    "id": 160125,
+    "name": "other",
+    "created_at": "2026-12-26T10:00:00Z",
+    "expires_at": None,
+    "not_before": None,
+    "org_id": ORG_OTHER,
+    "token_role": "read_only",
+}
+
+
+def _key_list_at_width(monkeypatch, width: int) -> None:
+    """Render tables at a chosen terminal width (piped output is 200 by default)."""
+    from rich.console import Console
+
+    from oh import ui as ui_module
+
+    monkeypatch.setattr(ui_module, "console", Console(width=width))
+
+
+def test_key_list_shows_the_level_and_the_org_name(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[BOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "LEVEL" in result.output
+    assert "ORG" in result.output
+    assert "agent_runner" in result.output
+    assert "acme" in result.output
+
+
+def test_key_list_marks_a_key_that_is_not_bound_to_an_org(tmp_path, monkeypatch):
+    """Unbound is the surprising case (it follows the current org), so it is labelled."""
+    _key_cloud(tmp_path, monkeypatch, keys=[UNBOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "all orgs" in result.output
+
+
+def test_key_list_shows_the_org_id_when_the_name_is_unknown(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[FOREIGN_KEY], org_names={})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    # The column ellipsises a uuid, so the prefix is what identifies the org.
+    assert ORG_OTHER[:13] in result.output
+
+
+def test_key_list_does_not_ask_for_org_names_without_bound_keys(tmp_path, monkeypatch):
+    seen = _key_cloud(tmp_path, monkeypatch, keys=[UNBOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["org_calls"] == 0, "no key is bound, so the extra request is not worth it"
+
+
+def test_key_list_asks_for_org_names_when_a_key_is_bound(tmp_path, monkeypatch):
+    seen = _key_cloud(tmp_path, monkeypatch, keys=[BOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["org_calls"] == 1
+
+
+def test_key_list_json_carries_the_org_name_additively(tmp_path, monkeypatch):
+    _key_cloud(tmp_path, monkeypatch, keys=[BOUND_KEY, UNBOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = {item["id"]: item for item in json.loads(result.stdout)}
+    bound, unbound = payload[160123], payload[160124]
+    # additive: nothing lost or renamed
+    assert bound["org_id"] == ORG_ID
+    assert bound["token_role"] == "agent_runner"
+    assert bound["expires_at"] == BOUND_KEY["expires_at"]
+    assert bound["status"] == "active"
+    assert bound["org_name"] == "acme"
+    assert unbound["org_id"] is None
+    assert unbound["org_name"] is None
+
+
+def test_key_list_hides_the_access_columns_when_narrow(tmp_path, monkeypatch):
+    _key_list_at_width(monkeypatch, 100)
+    _key_cloud(tmp_path, monkeypatch, keys=[BOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "LEVEL" not in result.output
+    assert "ORG" not in result.output
+    assert "STATUS" in result.output, "the columns that always fit stay"
+
+
+def test_key_list_hint_names_an_unbound_key_when_the_column_is_hidden(tmp_path, monkeypatch):
+    _key_list_at_width(monkeypatch, 100)
+    _key_cloud(tmp_path, monkeypatch, keys=[UNBOUND_KEY, BOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "1 key not bound to an org (all orgs)" in result.output
+    assert "--wide shows LEVEL and ORG" in result.output
+
+
+def test_key_list_ids_makes_no_org_lookup(tmp_path, monkeypatch):
+    """`--ids` is the scripting surface; it must not pay for names it never shows."""
+    seen = _key_cloud(tmp_path, monkeypatch, keys=[BOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list", "--ids"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split() == ["160123"]
+    assert seen["org_calls"] == 0
+
+
+def test_key_list_shows_the_access_columns_from_110_columns(tmp_path, monkeypatch):
+    """Six columns fit 110 by borrowing from NAME; the timestamps need 150."""
+    _key_list_at_width(monkeypatch, 110)
+    _key_cloud(tmp_path, monkeypatch, keys=[BOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "LEVEL" in result.output and "ORG" in result.output
+    assert "CREATED" not in result.output
+    widest = max(len(line) for line in result.output.splitlines())
+    assert widest <= 110, "the six columns must still fit the terminal"
+
+
+def test_key_list_shows_the_access_columns_at_120_and_timestamps_later(tmp_path, monkeypatch):
+    _key_list_at_width(monkeypatch, 120)
+    _key_cloud(tmp_path, monkeypatch, keys=[BOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "LEVEL" in result.output and "ORG" in result.output
+    assert "CREATED" not in result.output, "timestamps need their own width"
+
+
+def test_key_list_wide_forces_every_column(tmp_path, monkeypatch):
+    _key_list_at_width(monkeypatch, 80)
+    _key_cloud(tmp_path, monkeypatch, keys=[BOUND_KEY], org_names={ORG_ID: "acme"})
+
+    result = CliRunner().invoke(main, ["key", "list", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    for header in ("LEVEL", "ORG", "CREATED", "LAST USED"):
+        assert header in result.output
 
 
 def test_key_list_filters_by_status(tmp_path, monkeypatch):
@@ -3577,24 +3761,41 @@ CREATED_KEY = {
     "not_before": None,
     "expires_at": "2027-12-28T13:00:00Z",
     "org_id": None,
+    "token_role": "full_access",
     "key": "oh_secret_value",
 }
 
+#: What an org owner holds (a subset of the real list): enough for six levels,
+#: not `create_organization`, so `provisioner` is the one they cannot create.
+OWNER_PERMISSIONS = [
+    "view_org_conversations",
+    "edit_org_settings",
+    "manage_api_keys",
+    "view_billing",
+]
 
-def _key_create_cloud(tmp_path, monkeypatch, *, response=None, error=None):
+
+def _key_create_cloud(
+    tmp_path, monkeypatch, *, response=None, error=None, permissions=OWNER_PERMISSIONS
+):
     """A cloud host whose `key create` is a fake; returns the calls it recorded.
 
-    The fake echoes back the expiry it was handed, the way the app server does;
-    `response=` replaces that to model a server that stored something else.
+    The fake echoes back the expiry and level it was handed, the way the app
+    server does; `response=` replaces that to model a server that stored
+    something else.
     """
     _write_host(
         tmp_path, monkeypatch, name="cloud", kind="cloud", host="https://cloud.test", api_key="k"
     )
-    seen = {"calls": []}
+    seen = {"calls": [], "permission_calls": 0}
 
     class FakeCloud(targets_mod.CloudTarget):
-        def create_api_key(self, name, *, expires_at=None):
-            seen["calls"].append({"name": name, "expires_at": expires_at})
+        def my_permissions(self):
+            seen["permission_calls"] += 1
+            return None if permissions is None else list(permissions)
+
+        def create_api_key(self, name, *, expires_at=None, token_role=None):
+            seen["calls"].append({"name": name, "expires_at": expires_at, "token_role": token_role})
             if error is not None:
                 raise targets_mod.TargetError(error)
             if response is not None:
@@ -3605,6 +3806,8 @@ def _key_create_cloud(tmp_path, monkeypatch, *, response=None, error=None):
                 payload["expires_at"] = (
                     expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
                 )
+            if token_role is not None:
+                payload["token_role"] = token_role
             return payload
 
     monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeCloud(host))
@@ -3617,9 +3820,11 @@ def test_key_create_without_an_expiry_asks_for_none(tmp_path, monkeypatch):
     result = CliRunner().invoke(main, ["key", "create", "laptop"])
 
     assert result.exit_code == 0, result.output
-    assert seen["calls"] == [{"name": "laptop", "expires_at": None}]
+    assert seen["calls"] == [{"name": "laptop", "expires_at": None, "token_role": None}]
+    assert seen["permission_calls"] == 0, "no level asked for, so no permission lookup"
     assert "oh_secret_value" in result.stdout
     assert "expires: 2027-12-28 13:00" in result.output
+    assert "access:" not in result.output, "the level was not asked for, so it is not announced"
 
 
 def test_key_create_expire_counts_from_now(tmp_path, monkeypatch):
@@ -3824,6 +4029,217 @@ def test_key_create_surfaces_a_server_refusal(tmp_path, monkeypatch):
     assert "Expiration date cannot be in the past" in result.output
     assert "422" in result.output
     assert len(seen["calls"]) == 1
+
+
+def test_key_create_access_is_sent_when_asked(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", "read_only"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["calls"] == [{"name": "laptop", "expires_at": None, "token_role": "read_only"}]
+    assert "access: read_only" in result.output
+
+
+def test_key_create_access_is_case_and_dash_insensitive(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", "AGENT-RUNNER"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["calls"][0]["token_role"] == "agent_runner"
+
+
+def test_key_create_access_carries_an_expiry_too(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main,
+        ["key", "create", "laptop", "--access", "org_admin", "--expires-at", "2027-02-01"],
+    )
+
+    assert result.exit_code == 0, result.output
+    call = seen["calls"][0]
+    assert call["token_role"] == "org_admin"
+    assert call["expires_at"] == datetime(2027, 2, 1, tzinfo=timezone.utc)
+
+
+def test_key_create_refuses_an_unknown_access_level(tmp_path, monkeypatch):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", "wizard"])
+
+    assert result.exit_code == 2
+    assert "unknown access level 'wizard'" in result.output
+    for level in ("read_only", "agent_runner", "automation_builder", "provisioner", "full_access"):
+        assert level in result.output
+    assert seen["calls"] == []
+
+
+def test_key_create_refuses_an_empty_access_level(tmp_path, monkeypatch):
+    """`--access ""` must not fall through to the server's widest default."""
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", ""])
+
+    assert result.exit_code == 2
+    assert "--access was empty" in result.output
+    assert seen["calls"] == [], "nothing was created"
+
+
+def test_key_create_refuses_an_org_gated_level_the_account_lacks(tmp_path, monkeypatch):
+    """`org_admin` needs `edit_org_settings`, which a plain member does not hold."""
+    seen = _key_create_cloud(tmp_path, monkeypatch, permissions=["manage_api_keys"])
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", "org_admin"])
+
+    assert result.exit_code == 2
+    flat = " ".join(result.output.split())
+    assert "--access org_admin is not available to this account" in flat
+    assert "needs edit_org_settings" in flat
+    assert ("available: read_only, agent_runner, automation_builder, full_access") in flat
+    assert seen["calls"] == [], "nothing was created"
+
+
+def test_key_create_sends_provisioner_without_asking_local_permissions(tmp_path, monkeypatch):
+    """`create_organization` is a super role `/users/me` never reports, so the CLI
+    cannot judge it: it must send the level and let the server answer, not refuse
+    it for every account (the console can show it only because it reads the
+    org-scoped `/organizations/{id}/me`)."""
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", "provisioner"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["permission_calls"] == 0, "no org-role permission set can answer for it"
+    assert seen["calls"][0]["token_role"] == "provisioner"
+
+
+@pytest.mark.parametrize(
+    "level", ["read_only", "agent_runner", "automation_builder", "full_access"]
+)
+def test_key_create_always_offered_levels_skip_the_permission_lookup(tmp_path, monkeypatch, level):
+    seen = _key_create_cloud(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", level])
+
+    assert result.exit_code == 0, result.output
+    assert seen["permission_calls"] == 0
+    assert seen["calls"][0]["token_role"] == level
+
+
+def test_key_create_sends_org_auditor_even_without_the_org_permission(tmp_path, monkeypatch):
+    """A superadmin gets `view_org_conversations` from the Super Admin dashboard,
+    which `/users/me` does not report, so this level must not be gated locally."""
+    seen = _key_create_cloud(tmp_path, monkeypatch, permissions=["manage_api_keys"])
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", "org_auditor"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["calls"][0]["token_role"] == "org_auditor"
+
+
+def test_key_create_sends_an_org_gated_level_when_permissions_are_unreadable(
+    tmp_path,
+    monkeypatch,
+):
+    """Degrade, never guess: unreadable permissions leave the decision to the server."""
+    seen = _key_create_cloud(tmp_path, monkeypatch, permissions=None)
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", "org_admin"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["calls"][0]["token_role"] == "org_admin"
+
+
+def test_key_create_surfaces_a_role_refusal(tmp_path, monkeypatch):
+    """The real refusal is a 403, which the transport maps to an auth rejection."""
+    import httpx
+
+    _write_host(
+        tmp_path, monkeypatch, name="cloud", kind="cloud", host="https://cloud.test", api_key="k"
+    )
+    seen = []
+
+    def handler(request):
+        if request.url.path == "/api/v1/users/me":
+            return httpx.Response(200, json={"permissions": ["edit_org_settings"]})
+        seen.append(json.loads(request.read() or b"{}"))
+        return httpx.Response(
+            403,
+            json={"detail": "Your role cannot create a key with access level 'org_admin'"},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        targets_mod,
+        "target_for",
+        lambda host, client_=None: targets_mod.CloudTarget(host, client),
+    )
+
+    result = CliRunner().invoke(main, ["key", "create", "laptop", "--access", "org_admin"])
+
+    assert result.exit_code == 4, "a 403 is an auth rejection, as everywhere else"
+    flat = " ".join(result.output.split())
+    assert "credential rejected" in flat
+    assert "Your role cannot create a key with access level 'org_admin'" in flat
+    assert seen == [{"name": "laptop", "token_role": "org_admin"}]
+
+
+def test_key_create_help_lists_the_levels():
+    result = CliRunner().invoke(main, ["key", "create", "--help"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    for level in (
+        "read_only",
+        "agent_runner",
+        "automation_builder",
+        "org_auditor",
+        "org_admin",
+        "provisioner",
+        "full_access",
+    ):
+        assert level in flat
+    assert "the server's own default (full_access) stands" in flat
+
+
+def test_api_key_levels_available_covers_only_org_role_gates():
+    from oh.models import (
+        API_KEY_LEVEL_ORG_ROLE_GATES,
+        API_KEY_LEVELS,
+        api_key_levels_available,
+    )
+
+    # Only `org_admin` is enforced locally; the rest are the server's call
+    # (`org_auditor` and `provisioner` can be held through a super role).
+    assert API_KEY_LEVEL_ORG_ROLE_GATES == ("org_admin",)
+    # Nothing known about the account: every level, so the server decides.
+    assert api_key_levels_available(None) == list(API_KEY_LEVELS)
+    # A plain member: the three base levels and full_access.
+    assert api_key_levels_available([]) == [
+        "read_only",
+        "agent_runner",
+        "automation_builder",
+        "full_access",
+    ]
+    # An org owner (this user's live permission set, cut down to the gates).
+    assert api_key_levels_available(OWNER_PERMISSIONS) == [
+        "read_only",
+        "agent_runner",
+        "automation_builder",
+        "org_auditor",
+        "org_admin",
+        "full_access",
+    ]
+    # `provisioner` never appears, even if the input carries its permission: that
+    # gate is a super role `/users/me` does not report, so the CLI must not judge
+    # it (see API_KEY_LEVEL_ORG_ROLE_GATES).
+    assert "provisioner" not in api_key_levels_available(
+        OWNER_PERMISSIONS + ["create_organization"]
+    )
 
 
 def test_key_create_help_states_the_units_and_the_utc_rule():

@@ -12,7 +12,15 @@ from datetime import datetime, timedelta, timezone
 import click
 
 from .. import targets, ui
-from ..models import API_KEY_STATUSES, api_key_status, parse_timestamp
+from ..models import (
+    API_KEY_LEVEL_ORG_ROLE_GATES,
+    API_KEY_LEVEL_ORG_ROLE_PERMISSIONS,
+    API_KEY_LEVELS,
+    API_KEY_STATUSES,
+    api_key_levels_available,
+    api_key_status,
+    parse_timestamp,
+)
 from .common import (
     UsageError,
     cloud_target,
@@ -159,6 +167,18 @@ def key_group() -> None:
     """
 
 
+def _org_cell(item: dict) -> tuple[str, str]:
+    """Which org a key is bound to: its name, its id, or `all orgs` when unbound.
+
+    Unbound is the case worth noticing — that key follows the account's current
+    organization, which the web UI can change — so it is marked, never blank.
+    """
+    org_id = item.get("org_id")
+    if org_id is None:
+        return "all orgs", ui.ATTENTION_STYLE
+    return str(item.get("org_name") or org_id), ui.META_STYLE
+
+
 @key_group.command("list")
 @click.option(
     "--status",
@@ -190,10 +210,25 @@ def key_list(
     resolved = load_resolved(host_arg)
     with cloud_target(resolved, "API keys") as target:
         items = target.api_keys()
+        # Names are resolved only where they are shown: `--ids` never needs them,
+        # and an unreadable org list still leaves the id saying which org.
+        org_names = (
+            target.organization_names()
+            if not ids_only and any(item.get("org_id") for item in items)
+            else {}
+        )
 
     # The server has no filter and no status column: both are derived here, the
-    # same way the cloud UI derives them.
-    keys = [{**item, "status": api_key_status(item)} for item in items]
+    # same way the cloud UI derives them. `org_name` is resolved for display and
+    # added to `--json` alongside the untouched `org_id`.
+    keys = [
+        {
+            **item,
+            "status": api_key_status(item),
+            "org_name": org_names.get(str(item.get("org_id"))) if item.get("org_id") else None,
+        }
+        for item in items
+    ]
     keys.sort(key=lambda item: item.get("id") or 0, reverse=True)
     if status_filter:
         keys = [item for item in keys if item["status"] == status_filter]
@@ -210,27 +245,43 @@ def key_list(
         return
 
     width = ui.console.width
-    cols = [
-        ui.Col("ID", width=8),
-        ui.Col("NAME", width=36),
-        ui.Col("STATUS", width=8),
-        ui.Col("EXPIRES", width=16),
-    ]
-    if wide or width >= 110:
+    # Six columns fit 110 characters (by borrowing a little from NAME) and eight
+    # need 150, so at 110-149 the access columns take the two slots CREATED and
+    # LAST USED used to hold; `--wide` shows all eight at any width. A key with
+    # no org binding is the surprising case, so when the column is hidden the
+    # hint below the table names it rather than letting it go blank.
+    show_access = wide or width >= 110
+    show_times = wide or width >= 150
+    cols = [ui.Col("ID", width=8), ui.Col("NAME")]
+    if show_access:
+        cols += [ui.Col("LEVEL", width=18), ui.Col("ORG", width=16)]
+    cols += [ui.Col("STATUS", width=8), ui.Col("EXPIRES", width=16)]
+    if show_times:
         cols.append(ui.Col("CREATED", width=16))
         cols.append(ui.Col("LAST USED", width=16))
+    # NAME takes what is left, never more than it held before the new columns.
+    cols[1] = ui.Col("NAME", width=min(36, ui.budget(cols, minimum=24)) if show_access else 36)
     rows = []
     for item in keys:
         values = {
             "ID": ui.cell(str(item.get("id", "-")), ui.ID_STYLE),
             "NAME": item.get("name") or "-",
+            "LEVEL": (item.get("token_role") or "-", ui.META_STYLE),
+            "ORG": _org_cell(item),
             "STATUS": ui.cell(item["status"], ui.status_style(item["status"])),
             "EXPIRES": (short_time(item.get("expires_at")), ui.META_STYLE),
             "CREATED": (short_time(item.get("created_at")), ui.META_STYLE),
             "LAST USED": (short_time(item.get("last_used_at")), ui.META_STYLE),
         }
         rows.append([values[col.header] for col in cols])
-    ui.table(cols, rows)
+    # `--wide` promises every column: let the table be as wide as it needs even
+    # when the terminal is narrower, instead of ellipsising the columns away.
+    ui.table(cols, rows, width=ui.natural_width(cols, 0) if wide else None)
+    if not show_access:
+        unbound = sum(1 for item in keys if item.get("org_id") is None)
+        if unbound:
+            noun = "key" if unbound == 1 else "keys"
+            ui.hint(f"{unbound} {noun} not bound to an org (all orgs); --wide shows LEVEL and ORG")
 
 
 _EXPIRE_RE = re.compile(r"^(\d+)([hdwmy])$")
@@ -320,6 +371,14 @@ def _stored_expiry(requested: datetime | None, payload: dict) -> tuple[str, str 
 @key_group.command("create")
 @click.argument("name")
 @click.option(
+    "--access",
+    "access",
+    metavar="LEVEL",
+    help="What the key may do: read_only, agent_runner, automation_builder, "
+    "org_auditor, org_admin, provisioner or full_access. Omitted, the server's "
+    "own default (full_access) stands.",
+)
+@click.option(
     "--expire",
     metavar="DURATION",
     help="Lifetime from now, in UTC: 12h, 30d, 2w, 6m, 1y.",
@@ -336,6 +395,7 @@ def _stored_expiry(requested: datetime | None, payload: dict) -> tuple[str, str 
 def key_create(
     ctx: click.Context,
     name: str,
+    access: str | None,
     expire: str | None,
     expires_at: str | None,
     host_arg: str | None,
@@ -349,10 +409,23 @@ def key_create(
     Units: h hours, d days, w weeks, m calendar months, y calendar years
     (12 months). The day is clamped in a shorter month: Jan 31 + 1m is Feb 28,
     or Feb 29 in a leap year.
+
+    The access level is also fixed at creation. It can never do more than your
+    own role allows; the org-role-gated levels your account cannot create are
+    refused up front, and the rest are the server's call.
     """
     as_json = ctx.obj["json"]
     if expire and expires_at:
         raise UsageError("pass only one of --expire, --expires-at")
+    level = None
+    if access is not None:
+        level = access.strip().lower().replace("-", "_")
+        if not level:
+            raise UsageError(f"--access was empty; use one of {', '.join(API_KEY_LEVELS)}")
+        if level not in API_KEY_LEVELS:
+            raise UsageError(
+                f"unknown access level {access!r}; use one of {', '.join(API_KEY_LEVELS)}"
+            )
     when = None
     if expire:
         when = parse_expiry(expire)
@@ -360,7 +433,20 @@ def key_create(
         when = parse_instant(expires_at)
     resolved = load_resolved(host_arg)
     with cloud_target(resolved, "API keys") as target:
-        payload = target.create_api_key(name, expires_at=when)
+        # Only `org_admin` can be judged here. `org_auditor` and `provisioner` are
+        # gated by permissions a *super* role can hold, which `/users/me` does not
+        # report, so they go through untouched rather than being refused for the
+        # super-admins who hold them.
+        if level in API_KEY_LEVEL_ORG_ROLE_GATES:
+            available = api_key_levels_available(target.my_permissions())
+            if level not in available:
+                needed = API_KEY_LEVEL_ORG_ROLE_PERMISSIONS[level]
+                raise UsageError(
+                    f"--access {level} is not available to this account"
+                    + (f" (needs {needed})" if needed else "")
+                    + f"; available: {', '.join(available)}"
+                )
+        payload = target.create_api_key(name, expires_at=when, token_role=level)
 
     expires, surprise = _stored_expiry(when, payload)
     if as_json:
@@ -373,6 +459,8 @@ def key_create(
     echo_duration = f" (in {expire})" if expire and not surprise else ""
     ui.success(f"created key [host]{ui.escape(name)}[/] (id {payload.get('id', '?')})")
     ui.note(f"expires: {expires}{echo_duration}")
+    if level is not None and payload.get("token_role"):
+        ui.note(f"access: {payload['token_role']}")
     if surprise:
         ui.warn(surprise)
     click.echo(payload.get("key") or "")

@@ -104,6 +104,8 @@ oh secret list | set NAME --value-stdin | unset NAME
 oh key list | create NAME | delete ID   # cloud *access* keys, not LLM keys
 oh key create laptop --expire 1y        # a calendar year (12 months), from now (UTC)
 oh key create deploy --expires-at 2027-01-31T00:00:00Z   # an absolute expiry
+oh key create ci --access agent_runner  # what the key may do; default full_access
+oh key list --wide                      # ...with LEVEL and ORG (bound org, or all orgs)
 oh key list --status expired            # active, pending or expired, as the UI shows it
 oh key list --status expired --ids      # one id per line, for a loop
 oh key list --status expired --ids | xargs oh key delete --yes   # the cleanup loop
