@@ -340,7 +340,28 @@ later refresh identifies the dead key it replaced. It deletes that key only
 once it has actually expired: a still-valid key may be in use on another machine
 or in CI, so it is reported and left alone. Keys created outside `oh` have no
 host entry pointing at them, so `oh key list --status expired --ids` remains the
-way to clean those up.
+way to clean those up. An expiry is fixed at creation: `POST /api/keys` is the
+only writer (`expires_at` is optional, and omitting it stores none) and there is
+no `PATCH`, so a different lifetime means creating another key
+(`oh key create NAME --expire 1y`). Never present the requested expiry as fact:
+print `expires_at` from the response, which is the row that was persisted, and
+warn when it is not the one the command asked for. `--expire` units are
+`h`/`d`/`w`/`m`/`y`, where `m` is **calendar** months and `y` is 12 of them
+(clamped: Jan 31 + 1m is Feb 28): a lifetime is never expressed in minutes here,
+and saying `m` means months is the whole point of the flag.
+
+`oh auth refresh --api-key` (or `--api-key-stdin`) installs a key created by
+hand in the cloud UI instead of running the device flow: an Enterprise device
+key expires within a week, while a manual key can be long-lived, so this is both
+how a host switches to one and how that key is renewed later. The key is
+verified with `authlib.verify` before anything is written, `key_id` is learned
+from the host as usual, and a rejected key leaves the config untouched. A
+supplied key is a credential: never print it, log it, or put it in a `--json`
+payload — identify it by `key_id`, and use `ui.masked` if text must show
+something of it. `--api-key` lands in shell history and the process list, so its
+help text points at `--api-key-stdin`, which reads exactly one line and strips
+it — a second non-empty line is refused, because a pipe carrying more than one
+key must not have one of them guessed as the credential.
 
 **One status column.** `conv list` shows a single STATUS word per conversation,
 from `Conversation.display_status()`: `archived` (the tag, or a MISSING sandbox),

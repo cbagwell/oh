@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json as jsonlib
+import re
 import shlex
 import sys
+from calendar import monthrange
+from datetime import datetime, timedelta, timezone
 
 import click
 
 from .. import targets, ui
-from ..models import API_KEY_STATUSES, api_key_status
+from ..models import API_KEY_STATUSES, api_key_status, parse_timestamp
 from .common import (
     UsageError,
     cloud_target,
@@ -230,22 +233,148 @@ def key_list(
     ui.table(cols, rows)
 
 
+_EXPIRE_RE = re.compile(r"^(\d+)([hdwmy])$")
+#: Every unit the flag accepts, in the order the help lists them.
+_EXPIRE_UNITS = ("h", "d", "w", "m", "y")
+
+
+def _add_months(when: datetime, months: int) -> datetime:
+    """Add calendar months, clamping to the last day when the month is shorter.
+
+    A key made on the 31st should expire on the 30th (or the 28th/29th) rather
+    than sliding into the following month, which is what adding days would do.
+    """
+    index = when.month - 1 + months
+    year, month = when.year + index // 12, index % 12 + 1
+    return when.replace(year=year, month=month, day=min(when.day, monthrange(year, month)[1]))
+
+
+def parse_expiry(text: str) -> datetime:
+    """Resolve `12h` / `30d` / `2w` / `6m` / `1y` to an instant, counted from now (UTC)."""
+    match = _EXPIRE_RE.match(text.strip().lower())
+    if not match:
+        raise UsageError(
+            f"cannot parse --expire {text!r}; use a count and one of "
+            f"{', '.join(_EXPIRE_UNITS)} (--expires-at takes a timestamp instead)"
+        )
+    amount, unit = int(match.group(1)), match.group(2)
+    if amount <= 0:
+        raise UsageError(f"--expire {text!r} is not in the future")
+    now = datetime.now(timezone.utc)
+    try:
+        if unit == "h":
+            return now + timedelta(hours=amount)
+        if unit == "d":
+            return now + timedelta(days=amount)
+        if unit == "w":
+            return now + timedelta(weeks=amount)
+        return _add_months(now, amount * (12 if unit == "y" else 1))
+    except (OverflowError, ValueError) as exc:
+        raise UsageError(f"--expire {text!r} is past the last representable date") from exc
+
+
+def parse_instant(text: str) -> datetime:
+    """An ISO-8601 expiry; without an offset it is read as UTC, the way the API reads it."""
+    try:
+        parsed = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise UsageError(
+            f"cannot parse --expires-at {text!r}; use an ISO-8601 timestamp, "
+            "e.g. 2027-01-31T00:00:00Z"
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    if parsed <= datetime.now(timezone.utc):
+        raise UsageError(f"--expires-at {text!r} is not in the future")
+    return parsed
+
+
+def _utc_stamp(value: datetime) -> str:
+    """An instant the way `key list` prints one, so two of them compare at a glance."""
+    return short_time(value.astimezone(timezone.utc).isoformat())
+
+
+def _stored_expiry(requested: datetime | None, payload: dict) -> tuple[str, str | None]:
+    """The expiry the server stored, and a warning when it is not the one asked for.
+
+    The response describes the row that was persisted; a difference means the
+    server overrode the request, which must not pass silently.
+    """
+    actual_text = payload.get("expires_at")
+    actual = parse_timestamp(actual_text)
+    if actual is None:
+        warning = (
+            None
+            if requested is None
+            else f"the server stored no expiry; asked for {_utc_stamp(requested)} UTC"
+        )
+        return "never", warning
+    if requested is not None and abs((actual - requested).total_seconds()) > 60:
+        return short_time(actual_text), (
+            f"the server stored {short_time(actual_text)} UTC "
+            f"rather than the requested {_utc_stamp(requested)} UTC"
+        )
+    return short_time(actual_text), None
+
+
 @key_group.command("create")
 @click.argument("name")
+@click.option(
+    "--expire",
+    metavar="DURATION",
+    help="Lifetime from now, in UTC: 12h, 30d, 2w, 6m, 1y.",
+)
+@click.option(
+    "--expires-at",
+    metavar="TIMESTAMP",
+    help="Absolute ISO-8601 expiry, e.g. 2027-01-31T00:00:00Z. "
+    "A timestamp without an offset is read as UTC.",
+)
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.pass_context
 @handles_errors
-def key_create(ctx: click.Context, name: str, host_arg: str | None) -> None:
-    """Create an API key (printed once)."""
+def key_create(
+    ctx: click.Context,
+    name: str,
+    expire: str | None,
+    expires_at: str | None,
+    host_arg: str | None,
+) -> None:
+    """Create an API key (printed once).
+
+    With neither --expire nor --expires-at the key never expires, which is what
+    the server stores when the field is omitted. An expiry is fixed at creation:
+    changing it means creating another key.
+
+    Units: h hours, d days, w weeks, m calendar months, y calendar years
+    (12 months). The day is clamped in a shorter month: Jan 31 + 1m is Feb 28,
+    or Feb 29 in a leap year.
+    """
     as_json = ctx.obj["json"]
+    if expire and expires_at:
+        raise UsageError("pass only one of --expire, --expires-at")
+    when = None
+    if expire:
+        when = parse_expiry(expire)
+    elif expires_at:
+        when = parse_instant(expires_at)
     resolved = load_resolved(host_arg)
     with cloud_target(resolved, "API keys") as target:
-        payload = target.create_api_key(name)
+        payload = target.create_api_key(name, expires_at=when)
 
+    expires, surprise = _stored_expiry(when, payload)
     if as_json:
         click.echo(jsonlib.dumps(payload, indent=2))
+        if surprise:
+            ui.warn(surprise)
         return
+    # Echo the duration only when the server stored it: "(in 30d)" beside a
+    # different instant would contradict the warning printed under it.
+    echo_duration = f" (in {expire})" if expire and not surprise else ""
     ui.success(f"created key [host]{ui.escape(name)}[/] (id {payload.get('id', '?')})")
+    ui.note(f"expires: {expires}{echo_duration}")
+    if surprise:
+        ui.warn(surprise)
     click.echo(payload.get("key") or "")
     ui.warn("this value is shown once; store it now")
 

@@ -55,6 +55,35 @@ def _check_credential_flags(api_key: str | None, stdin: bool, token_env: str | N
         )
 
 
+def _read_supplied_key(api_key: str | None, stdin: bool) -> str | None:
+    """The key given on the command line, or None when neither flag was used.
+
+    An empty value is refused rather than installed: it would fail verification
+    with a message about the host, pointing the user at the wrong thing.
+    `--api-key-stdin` reads exactly one line: a second non-empty line means the
+    pipe carried something other than one key (a file of keys, or a stray
+    paste), and guessing which line is the credential would be worse than
+    refusing.
+    """
+    if api_key is not None and stdin:
+        raise UsageError("pass only one of --api-key, --api-key-stdin")
+    if api_key is None and not stdin:
+        return None
+    flag = "--api-key" if api_key is not None else "--api-key-stdin"
+    if api_key is not None:
+        key = api_key.strip()
+    else:
+        key = sys.stdin.readline().strip()
+        if sys.stdin.readline().strip():
+            raise UsageError(
+                "--api-key-stdin reads exactly one line; stdin carried more "
+                "(pipe one key, or pass --api-key)"
+            )
+    if not key:
+        raise UsageError(f"{flag} was empty; pass the API key to install")
+    return key
+
+
 def _device_authorize(base: str, no_browser: bool) -> str:
     """Run the OAuth device flow and return the token it issues."""
     with ui.console.status("Waiting for authorization…", spinner="dots"):
@@ -283,17 +312,37 @@ def auth_login(
 
 @auth.command("refresh")
 @click.argument("name", required=False)
+@click.option(
+    "--api-key",
+    help="Install a manually created key instead of the device flow "
+    "(in your shell history and ps; prefer --api-key-stdin).",
+)
+@click.option(
+    "--api-key-stdin",
+    is_flag=True,
+    help="Read exactly one line from stdin as the key to install.",
+)
 @click.option("--no-prune", is_flag=True, help="Keep the expired key this host was using.")
 @click.option("--no-browser", is_flag=True, help="Do not open a browser during device flow.")
 @click.pass_context
 @handles_errors
-def auth_refresh(ctx: click.Context, name: str | None, no_prune: bool, no_browser: bool) -> None:
+def auth_refresh(
+    ctx: click.Context,
+    name: str | None,
+    api_key: str | None,
+    api_key_stdin: bool,
+    no_prune: bool,
+    no_browser: bool,
+) -> None:
     """Renew a host's credential in place, like `gh auth refresh`.
 
-    Same host, same name, new token: the entry keeps its identity and bumps its
-    revision. An expired key this host was using is deleted afterwards; a key
-    that is still valid is reported and left alone, because another machine or a
-    CI job may be using it.
+    Same host, same name, new credential: the entry keeps its identity and bumps
+    its revision. The default is the cloud device flow; `--api-key` (or better,
+    `--api-key-stdin`) installs a long-lived key you created in the cloud UI
+    instead, which is how an Enterprise host moves off short-lived device keys.
+    An expired key this host was using is deleted afterwards; a key that is still
+    valid is reported and left alone, because another machine or a CI job may be
+    using it.
     """
     as_json = ctx.obj["json"]
     cfg = cfglib.load()
@@ -316,12 +365,18 @@ def auth_refresh(ctx: click.Context, name: str | None, no_prune: bool, no_browse
     # still in hand, a host that predates `key_id` can say which key it is.
     old_key_id = host.key_id if host.key_id is not None else _probe_key_id(host)
 
-    key = _device_authorize(host.host, no_browser)
+    supplied = _read_supplied_key(api_key, api_key_stdin)
+    if supplied is None:
+        method = "device"
+        key = _device_authorize(host.host, no_browser)
+    else:
+        method = "api_key"
+        key = supplied
     renewed = Host(
         name=host.name,
         kind=host.kind,
         host=host.host,
-        auth_method="device",
+        auth_method=method,
         api_key=key,
     )
     renewed.id = host.id
@@ -364,7 +419,10 @@ def auth_refresh(ctx: click.Context, name: str | None, no_prune: bool, no_browse
         f"Refreshed [host]{renewed.name}[/] at {renewed.host}"
         f" [dim]({renewed.account or 'authenticated'})[/]"
     )
-    ui.note(f"credential: stored in {path}")
+    if supplied is None:
+        ui.note(f"credential: stored in {path}")
+    else:
+        ui.note(f"credential: replaced with the supplied API key, stored in {path}")
     if removed:
         ui.note(f"removed expired key [key]{removed.get('id')}[/] ({removed.get('name') or '-'})")
     elif kept:
@@ -374,6 +432,8 @@ def auth_refresh(ctx: click.Context, name: str | None, no_prune: bool, no_browse
             f"until {str(kept.get('expires_at'))[:10] or 'unknown'}; "
             f"remove it with `oh key delete {kept.get('id')}`"
         )
+    elif supplied is not None:
+        ui.note("superseded key: none recorded for this host, so nothing was deleted")
 
 
 @auth.command("list")
