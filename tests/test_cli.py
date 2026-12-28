@@ -4915,7 +4915,7 @@ def test_conv_list_tree_says_when_children_fell_outside_the_window(monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "(1 child)" in result.output
-    assert "1 sub-conversation of these parents is outside this window" in result.output
+    assert "1 sub-conversation of these parents is not in this result" in result.output
 
 
 def test_conv_list_tree_stays_quiet_when_it_cannot_know(monkeypatch):
@@ -4925,7 +4925,82 @@ def test_conv_list_tree_stays_quiet_when_it_cannot_know(monkeypatch):
     result = CliRunner().invoke(main, ["conv", "list", "--tree", "--limit", "3"])
 
     assert result.exit_code == 0, result.output
-    assert "outside this window" not in result.output
+    assert "not in this result" not in result.output
+
+
+def test_conv_list_flat_stays_quiet_when_every_child_is_in_the_window(monkeypatch):
+    """Flat mode never nests, so presence is decided by the result set, not counts."""
+    items = _tree_items()
+    items[1].child_ids = ["cccccccc-3", "dddddddd-4"]  # both are listed too
+    _tree_target(monkeypatch, items)
+
+    flat = CliRunner().invoke(main, ["conv", "list", "--wide"])
+    tree = CliRunner().invoke(main, ["conv", "list", "--wide", "--tree"])
+
+    assert flat.exit_code == 0, flat.output
+    assert tree.exit_code == 0, tree.output
+    assert "cccccccc" in flat.output and "dddddddd" in flat.output
+    assert "not in this result" not in flat.output
+    assert "not in this result" not in tree.output
+
+
+def test_conv_list_flat_says_when_a_child_is_missing_from_the_result(monkeypatch):
+    """A `--limit` that cuts a child must still be reported, singular or plural."""
+    items = _tree_items()
+    items[1].child_ids = ["cccccccc-3", "dddddddd-4"]
+    _tree_target(monkeypatch, items)
+
+    one = CliRunner().invoke(main, ["conv", "list", "--limit", "3"])
+    one_tree = CliRunner().invoke(main, ["conv", "list", "--limit", "3", "--tree"])
+    both = CliRunner().invoke(main, ["conv", "list", "--limit", "2"])
+    both_tree = CliRunner().invoke(main, ["conv", "list", "--limit", "2", "--tree"])
+
+    assert one.exit_code == 0, one.output
+    assert "1 sub-conversation of these parents is not in this result" in one.output
+    # Flat and `--tree` count the same window, so they cannot disagree.
+    assert one_tree.output.count("not in this result") == 1
+    assert "1 sub-conversation of these parents is not in this result" in one_tree.output
+    assert both.exit_code == 0, both.output
+    assert "2 sub-conversations of these parents are not in this result" in both.output
+    assert "2 sub-conversations of these parents are not in this result" in both_tree.output
+
+
+def test_conv_list_flat_counts_a_child_present_even_when_it_is_not_nested(monkeypatch):
+    """A child with a broken parent link still shows up, so it is not missing."""
+    items = _tree_items()
+    items[1].child_ids = ["cccccccc-3"]
+    items[2].parent_id = None  # renders as an orphan; `--tree` cannot nest it
+    _tree_target(monkeypatch, items)
+
+    flat = CliRunner().invoke(main, ["conv", "list", "--wide"])
+    tree = CliRunner().invoke(main, ["conv", "list", "--wide", "--tree"])
+
+    assert "not in this result" not in flat.output
+    assert "not in this result" not in tree.output
+
+
+def test_conv_list_roots_does_not_claim_children_are_outside(monkeypatch):
+    """`--roots` excludes children by design, so none of them are missing."""
+    items = _tree_items()
+    items[1].child_ids = ["cccccccc-3", "dddddddd-4"]
+    _tree_target(monkeypatch, items)
+
+    result = CliRunner().invoke(main, ["conv", "list", "--roots", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    assert "not in this result" not in result.output
+
+
+def test_conv_list_parent_does_not_claim_children_are_outside(monkeypatch):
+    """`--parent` asks for one parent's children; a grandchild is not missing."""
+    items = _tree_items()
+    items[2].child_ids = ["99999999-9"]  # a grandchild this window never held
+    _tree_target(monkeypatch, items)
+
+    result = CliRunner().invoke(main, ["conv", "list", "--parent", "bbbbbbbb-2", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    assert "not in this result" not in result.output
 
 
 def test_conv_list_tree_ids_print_in_tree_order(monkeypatch):

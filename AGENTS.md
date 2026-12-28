@@ -296,9 +296,14 @@ the total otherwise). Two related traps: a cloud *search* row always carries an
 empty `sub_conversation_ids` (only `get`/`batch_get` fill it), so nesting must
 work from `parent_conversation_id` alone — which is why `--tree` counts the
 children it actually rendered, like the UI does. That count is window-scoped, so
-`conv list` also says how many of a parent's children fell outside the window;
-it can only do that where the plane reports child ids on the row (the agent
-server does, a cloud search row does not), and stays quiet rather than guessing.
+`conv list` also says how many of a parent's children are not in the result. It
+counts from the ids the result holds, not from what nesting rendered, so flat
+mode and `--tree` always agree (a listed child that cannot be nested still
+counts as present), and it stays silent under `--roots`/`--parent`, which leave
+children out on purpose. Say "not in this result", never "outside the window": a
+filter or a stale child id keeps a child out just as a page edge does. It can
+only do that where the plane reports child ids on the row (the agent server
+does, a cloud search row does not), and stays quiet rather than guessing.
 Id resolution passes `with_children=True` on purpose, so a child's short id
 resolves on a plane that hides children from a plain search.
 
