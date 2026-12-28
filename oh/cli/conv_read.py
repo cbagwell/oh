@@ -310,13 +310,19 @@ def conv_list(
         rows,
         width=ui.natural_width(cols, title_budget) if wide else None,
     )
-    # A parent's count is what this window holds, not what the conversation has:
-    # `--limit` (or a filter) can keep some of its children out of the result.
-    # The local plane reports every child id on the row, so the shortfall can be
-    # stated exactly; a cloud search row always carries an empty
-    # `sub_conversation_ids`, so there the window hints above are all we know.
-    rendered = {row.conversation.id: row.child_count for row in tree_rows}
-    outside = sum(max(0, len(item.child_ids) - rendered.get(item.id, 0)) for item in items)
+    # A parent's child list is what the plane knows, not what this result holds:
+    # `--limit` or a filter can keep some of its children out of the result, and
+    # a stale id may name a child that no longer exists. Count the ids the
+    # result set does not contain, so the number does not depend on `--tree`
+    # (nesting is the only thing that fills `child_count`) and stays zero on a
+    # cloud search row, which always carries an empty `sub_conversation_ids`.
+    # `--roots`/`--parent` exclude children by design, so none are missing there.
+    present = {item.id for item in items}
+    outside = (
+        0
+        if roots or parent_filter
+        else sum(1 for item in items for child in item.child_ids if child not in present)
+    )
     hinted = truncated or (total is None and len(items) >= limit)
     if truncated:
         ui.console.print()
@@ -329,7 +335,7 @@ def conv_list(
             ui.console.print()
         ui.hint(
             f"{outside} sub-conversation{'s' if outside > 1 else ''} of these parents "
-            f"{'are' if outside > 1 else 'is'} outside this window"
+            f"{'are' if outside > 1 else 'is'} not in this result"
         )
 
 
