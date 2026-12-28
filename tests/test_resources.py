@@ -113,6 +113,88 @@ def test_cloud_create_api_key_sends_the_expiry_as_a_utc_instant():
     assert seen == [{"name": "new", "expires_at": "2027-01-31T00:00:00Z"}]
 
 
+def test_cloud_create_api_key_sends_the_access_level():
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.read()))
+        return httpx.Response(200, json={"id": 2, "name": "new", "key": "oh_secret"})
+
+    with make_client(handler) as client:
+        CloudTarget(cloud_host(), client).create_api_key("new", token_role="agent_runner")
+
+    assert seen == [{"name": "new", "token_role": "agent_runner"}]
+
+
+def test_cloud_create_api_key_sends_both_expiry_and_level():
+    from datetime import datetime, timezone
+
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.read()))
+        return httpx.Response(200, json={"id": 2, "name": "new", "key": "oh_secret"})
+
+    with make_client(handler) as client:
+        CloudTarget(cloud_host(), client).create_api_key(
+            "new",
+            expires_at=datetime(2027, 1, 31, tzinfo=timezone.utc),
+            token_role="read_only",
+        )
+
+    assert seen == [
+        {"name": "new", "expires_at": "2027-01-31T00:00:00Z", "token_role": "read_only"}
+    ]
+
+
+def test_cloud_my_permissions_reads_the_account():
+    def handler(request):
+        assert request.url.path == "/api/v1/users/me"
+        return httpx.Response(200, json={"permissions": ["view_org_conversations", 7]})
+
+    with make_client(handler) as client:
+        assert CloudTarget(cloud_host(), client).my_permissions() == [
+            "view_org_conversations",
+            "7",
+        ]
+
+
+def test_cloud_my_permissions_is_best_effort():
+    """An unreadable `/users/me` must not fail a command; the server decides instead."""
+
+    def handler(request):
+        return httpx.Response(401, json={"detail": "expired"})
+
+    with make_client(handler) as client:
+        assert CloudTarget(cloud_host(), client).my_permissions() is None
+
+
+def test_cloud_organization_names_maps_ids_to_names():
+    def handler(request):
+        assert request.url.path == "/api/organizations"
+        return httpx.Response(
+            200,
+            json={
+                "items": [{"id": "o1", "name": "acme"}, {"id": "o2"}, {"name": "nameless"}],
+                "current_org_id": "o1",
+            },
+        )
+
+    with make_client(handler) as client:
+        assert CloudTarget(cloud_host(), client).organization_names() == {
+            "o1": "acme",
+            "o2": "o2",
+        }
+
+
+def test_cloud_organization_names_is_best_effort():
+    def handler(request):
+        return httpx.Response(500, json={"detail": "boom"})
+
+    with make_client(handler) as client:
+        assert CloudTarget(cloud_host(), client).organization_names() == {}
+
+
 def test_llm_key_endpoints():
     seen = []
 

@@ -350,6 +350,44 @@ warn when it is not the one the command asked for. `--expire` units are
 (clamped: Jan 31 + 1m is Feb 28): a lifetime is never expressed in minutes here,
 and saying `m` means months is the whole point of the flag.
 
+**Key access levels.** `POST /api/keys` takes `token_role`, one of
+`read_only`, `agent_runner`, `automation_builder`, `org_auditor`, `org_admin`,
+`provisioner`, `full_access` (omitted, the server's `full_access` default
+stands). `oh` enforces exactly **one** level locally — `org_admin`, via
+`API_KEY_LEVEL_ORG_ROLE_GATES` and `models.api_key_levels_available` — because
+`edit_org_settings` is in no super role, so the org-role answer from `/users/me`
+is the whole truth. Everything else is sent through on purpose:
+
+- `provisioner` needs `create_organization`, granted only in
+  `SUPER_ROLE_PERMISSIONS` (`server/auth/authorization.py:323`).
+- `org_auditor` needs `view_org_conversations`, which a superadmin also gets from
+  `SUPER_ADMIN_DASHBOARD_PERMISSIONS` while `ENABLE_SUPER_ADMIN` is on.
+
+`/users/me` reports org-role permissions only (`SaasUserAuth.get_org_info`), so
+gating either level refused it for the super-admins who hold it. The console can
+show both because it reads the org-scoped `/organizations/{id}/me`, whose
+permissions union the super role (`server/routes/org_models.py:715-722`); `oh`
+lets the server answer instead. Unreadable org-role permissions also pass
+through. Only `org_admin` costs the `/users/me` request.
+
+A refused level is a **403** — `Your role cannot create a key with access level
+'X'` — which `raise_for_error` maps to `AuthRejected`, so it exits 4 with a
+`credential rejected:` prefix; a 422 there means a malformed body, not a role
+refusal. Never test a role refusal with a fabricated 422.
+
+**Key orgs.** A key is bound to one organization, or to none ("all orgs", which
+follows the account's `current_org_id` and therefore the browser — never a good
+default). `key list` shows the binding: LEVEL and ORG take the two slots
+CREATED/LAST USED held, so they appear from 110 columns (NAME borrows the last
+few characters to fit six columns) and the timestamps return at 150; `--wide`
+forces all eight at any width, and `ui.table(width=…)` with `natural_width` is
+what makes that work below those widths. An unbound key must never render
+blank: it is `all orgs` in `ATTENTION_STYLE`, and when the ORG column is hidden
+the hint below the table names it. Org names come from one best-effort
+`GET /api/organizations`, asked for only when some key is bound **and** the
+output shows them (`--ids` never does), falling back to the id; `--json` gains
+`org_name` without touching `org_id`.
+
 `oh auth refresh --api-key` (or `--api-key-stdin`) installs a key created by
 hand in the cloud UI instead of running the device flow: an Enterprise device
 key expires within a week, while a manual key can be long-lived, so this is both
