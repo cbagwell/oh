@@ -1,0 +1,96 @@
+<svg class="rich-terminal" viewBox="0 0 1238 269.6" width="1238" height="270" xmlns="http://www.w3.org/2000/svg">
+    <!-- Generated with Rich https://www.textualize.io -->
+    <style>
+
+    @font-face {
+        font-family: "Fira Code";
+        src: local("Fira Code"), local("FiraCode-Regular"), local("FiraCode-Retina");
+        font-style: normal;
+        font-weight: 400;
+    }
+    @font-face {
+        font-family: "Fira Code";
+        src: local("Fira Code Bold"), local("FiraCode-Bold");
+        font-style: bold;
+        font-weight: 700;
+    }
+
+    .oh-terminal-matrix {
+        font-family: Fira Code, ui-monospace, SFMono-Regular, Menlo, Consolas,
+                     "DejaVu Sans Mono", monospace;
+        font-size: 20px;
+        line-height: 24.4px;
+        font-variant-east-asian: full-width;
+    }
+
+    .oh-terminal-title {
+        font-size: 18px;
+        font-weight: bold;
+        font-family: arial;
+    }
+
+    .oh-terminal-r1 { fill: #868887;text-decoration: underline; }
+.oh-terminal-r2 { fill: #c5c8c6 }
+.oh-terminal-r3 { fill: #68a0b3 }
+.oh-terminal-r4 { fill: #868887 }
+.oh-terminal-r5 { fill: #98a84b }
+.oh-terminal-r6 { fill: #6c6c6c }
+.oh-terminal-r7 { fill: #4e707b }
+.oh-terminal-r8 { fill: #cc555a }
+.oh-terminal-r9 { fill: #d0b344 }
+    </style>
+
+    <defs>
+    <clipPath id="oh-terminal-clip-terminal">
+      <rect x="0" y="0" width="1219.0" height="218.6" />
+    </clipPath>
+    <clipPath id="oh-terminal-line-0">
+    <rect x="0" y="1.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="oh-terminal-line-1">
+    <rect x="0" y="25.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="oh-terminal-line-2">
+    <rect x="0" y="50.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="oh-terminal-line-3">
+    <rect x="0" y="74.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="oh-terminal-line-4">
+    <rect x="0" y="99.1" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="oh-terminal-line-5">
+    <rect x="0" y="123.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="oh-terminal-line-6">
+    <rect x="0" y="147.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="oh-terminal-line-7">
+    <rect x="0" y="172.3" width="1220" height="24.65"/>
+            </clipPath>
+    </defs>
+
+    <rect fill="#292929" stroke="rgba(255,255,255,0.35)" stroke-width="1" x="1" y="1" width="1236" height="267.6" rx="8"/><text class="oh-terminal-title" fill="#c5c8c6" text-anchor="middle" x="618" y="27">oh&#160;conv&#160;list&#160;--tree</text>
+            <g transform="translate(26,22)">
+            <circle cx="0" cy="0" r="7" fill="#ff5f57"/>
+            <circle cx="22" cy="0" r="7" fill="#febc2e"/>
+            <circle cx="44" cy="0" r="7" fill="#28c840"/>
+            </g>
+        
+    <g transform="translate(9, 41)"
+       clip-path="url(#oh-terminal-clip-terminal)">
+    
+    <g class="oh-terminal-matrix">
+    <text class="oh-terminal-r1" x="0" y="20" textLength="134.2" clip-path="url(#oh-terminal-line-0)">ID&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r1" x="158.6" y="20" textLength="500.2" clip-path="url(#oh-terminal-line-0)">TITLE&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r1" x="683.2" y="20" textLength="97.6" clip-path="url(#oh-terminal-line-0)">STATUS&#160;&#160;</text><text class="oh-terminal-r1" x="805.2" y="20" textLength="195.2" clip-path="url(#oh-terminal-line-0)">UPDATED&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r1" x="1024.8" y="20" textLength="97.6" clip-path="url(#oh-terminal-line-0)">TOKENS&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="20" textLength="12.2" clip-path="url(#oh-terminal-line-0)">
+</text><text class="oh-terminal-r3" x="0" y="44.4" textLength="134.2" clip-path="url(#oh-terminal-line-1)">4f2a9c1e&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="158.6" y="44.4" textLength="378.2" clip-path="url(#oh-terminal-line-1)">Add&#160;retry&#160;to&#160;the&#160;webhook&#160;sender</text><text class="oh-terminal-r4" x="536.8" y="44.4" textLength="122" clip-path="url(#oh-terminal-line-1)">&#160;(1&#160;child)</text><text class="oh-terminal-r5" x="683.2" y="44.4" textLength="97.6" clip-path="url(#oh-terminal-line-1)">running&#160;</text><text class="oh-terminal-r6" x="805.2" y="44.4" textLength="195.2" clip-path="url(#oh-terminal-line-1)">2026-12-28&#160;18:42</text><text class="oh-terminal-r6" x="1024.8" y="44.4" textLength="97.6" clip-path="url(#oh-terminal-line-1)">184.2K&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="44.4" textLength="12.2" clip-path="url(#oh-terminal-line-1)">
+</text><text class="oh-terminal-r4" x="0" y="68.8" textLength="36.6" clip-path="url(#oh-terminal-line-2)">└─&#160;</text><text class="oh-terminal-r7" x="36.6" y="68.8" textLength="97.6" clip-path="url(#oh-terminal-line-2)">b81c6d02</text><text class="oh-terminal-r2" x="158.6" y="68.8" textLength="500.2" clip-path="url(#oh-terminal-line-2)">Write&#160;tests&#160;for&#160;the&#160;retry&#160;backoff&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r4" x="683.2" y="68.8" textLength="97.6" clip-path="url(#oh-terminal-line-2)">finished</text><text class="oh-terminal-r6" x="805.2" y="68.8" textLength="195.2" clip-path="url(#oh-terminal-line-2)">2026-12-28&#160;18:20</text><text class="oh-terminal-r6" x="1024.8" y="68.8" textLength="97.6" clip-path="url(#oh-terminal-line-2)">61.4K&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="68.8" textLength="12.2" clip-path="url(#oh-terminal-line-2)">
+</text><text class="oh-terminal-r3" x="0" y="93.2" textLength="134.2" clip-path="url(#oh-terminal-line-3)">2c7e5a91&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="158.6" y="93.2" textLength="500.2" clip-path="url(#oh-terminal-line-3)">Migrate&#160;the&#160;audit&#160;log&#160;to&#160;Postgres&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r4" x="683.2" y="93.2" textLength="97.6" clip-path="url(#oh-terminal-line-3)">finished</text><text class="oh-terminal-r6" x="805.2" y="93.2" textLength="195.2" clip-path="url(#oh-terminal-line-3)">2026-12-28&#160;17:55</text><text class="oh-terminal-r6" x="1024.8" y="93.2" textLength="97.6" clip-path="url(#oh-terminal-line-3)">412.9K&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="93.2" textLength="12.2" clip-path="url(#oh-terminal-line-3)">
+</text><text class="oh-terminal-r3" x="0" y="117.6" textLength="134.2" clip-path="url(#oh-terminal-line-4)">7a3f0d84&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="158.6" y="117.6" textLength="500.2" clip-path="url(#oh-terminal-line-4)">Investigate&#160;flaky&#160;checkout&#160;test&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r8" x="683.2" y="117.6" textLength="97.6" clip-path="url(#oh-terminal-line-4)">error&#160;&#160;&#160;</text><text class="oh-terminal-r6" x="805.2" y="117.6" textLength="195.2" clip-path="url(#oh-terminal-line-4)">2026-12-28&#160;16:31</text><text class="oh-terminal-r4" x="1024.8" y="117.6" textLength="97.6" clip-path="url(#oh-terminal-line-4)">-&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="117.6" textLength="12.2" clip-path="url(#oh-terminal-line-4)">
+</text><text class="oh-terminal-r3" x="0" y="142" textLength="134.2" clip-path="url(#oh-terminal-line-5)">e5b92c47&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="158.6" y="142" textLength="500.2" clip-path="url(#oh-terminal-line-5)">Draft&#160;release&#160;notes&#160;for&#160;0.5.0&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r9" x="683.2" y="142" textLength="97.6" clip-path="url(#oh-terminal-line-5)">paused&#160;&#160;</text><text class="oh-terminal-r6" x="805.2" y="142" textLength="195.2" clip-path="url(#oh-terminal-line-5)">2026-12-28&#160;15:47</text><text class="oh-terminal-r6" x="1024.8" y="142" textLength="97.6" clip-path="url(#oh-terminal-line-5)">15.9K&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="142" textLength="12.2" clip-path="url(#oh-terminal-line-5)">
+</text><text class="oh-terminal-r3" x="0" y="166.4" textLength="134.2" clip-path="url(#oh-terminal-line-6)">1d8f4b60&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="158.6" y="166.4" textLength="500.2" clip-path="url(#oh-terminal-line-6)">Refactor&#160;the&#160;sandbox&#160;client&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r4" x="683.2" y="166.4" textLength="97.6" clip-path="url(#oh-terminal-line-6)">idle&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r6" x="805.2" y="166.4" textLength="195.2" clip-path="url(#oh-terminal-line-6)">2026-12-28&#160;15:02</text><text class="oh-terminal-r6" x="1024.8" y="166.4" textLength="97.6" clip-path="url(#oh-terminal-line-6)">27.5K&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="166.4" textLength="12.2" clip-path="url(#oh-terminal-line-6)">
+</text><text class="oh-terminal-r3" x="0" y="190.8" textLength="134.2" clip-path="url(#oh-terminal-line-7)">c63a0e59&#160;&#160;&#160;</text><text class="oh-terminal-r4" x="158.6" y="190.8" textLength="500.2" clip-path="url(#oh-terminal-line-7)">Backfill&#160;missing&#160;usage&#160;metrics&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r4" x="683.2" y="190.8" textLength="97.6" clip-path="url(#oh-terminal-line-7)">archived</text><text class="oh-terminal-r6" x="805.2" y="190.8" textLength="195.2" clip-path="url(#oh-terminal-line-7)">2026-12-28&#160;14:38</text><text class="oh-terminal-r6" x="1024.8" y="190.8" textLength="97.6" clip-path="url(#oh-terminal-line-7)">8.7K&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="190.8" textLength="12.2" clip-path="url(#oh-terminal-line-7)">
+</text><text class="oh-terminal-r3" x="0" y="215.2" textLength="134.2" clip-path="url(#oh-terminal-line-8)">3b7e1c95&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="158.6" y="215.2" textLength="500.2" clip-path="url(#oh-terminal-line-8)">Bump&#160;the&#160;SDK&#160;to&#160;1.2.3&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="oh-terminal-r9" x="683.2" y="215.2" textLength="97.6" clip-path="url(#oh-terminal-line-8)">stopped&#160;</text><text class="oh-terminal-r6" x="805.2" y="215.2" textLength="195.2" clip-path="url(#oh-terminal-line-8)">2026-12-28&#160;14:11</text><text class="oh-terminal-r6" x="1024.8" y="215.2" textLength="97.6" clip-path="url(#oh-terminal-line-8)">1.24M&#160;&#160;&#160;</text><text class="oh-terminal-r2" x="1220" y="215.2" textLength="12.2" clip-path="url(#oh-terminal-line-8)">
+</text>
+    </g>
+    </g>
+</svg>
