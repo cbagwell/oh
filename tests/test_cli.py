@@ -4993,6 +4993,121 @@ def test_auth_login_accepts_the_bare_agent_server_explicitly(tmp_path, monkeypat
     assert cfglib.load().get("local").host == "http://localhost:18000"
 
 
+def _login_harness(monkeypatch, tmp_path):
+    """An agent server that answers the probe, recording every key it verifies."""
+    import httpx
+
+    from oh import auth as authlib
+    from oh.cli import auth as auth_cli
+
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+    seen = {"verified": []}
+
+    def handler(request):
+        if request.url.path == "/api/settings":
+            return httpx.Response(200, json={})
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json={"version": "1.0", "title": "OpenHands Agent Server"})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    monkeypatch.setattr(
+        auth_cli,
+        "http_client",
+        lambda timeout=15.0: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    real_verify = authlib.verify
+
+    def verify(host, key=None):
+        seen["verified"].append(key)
+        return real_verify(host, key, client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    monkeypatch.setattr(authlib, "verify", verify)
+    return seen
+
+
+def test_auth_login_reads_the_supplied_key_from_stdin(tmp_path, monkeypatch):
+    """`echo $AGENT_SERVER_API_KEY | oh auth login --api-key-stdin`, as the README shows."""
+    from oh import config as cfglib
+
+    seen = _login_harness(monkeypatch, tmp_path)
+
+    result = CliRunner().invoke(
+        main,
+        ["auth", "login", "--host", "http://localhost:18000", "--api-key-stdin"],
+        input="sk-from-stdin\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["verified"] == ["sk-from-stdin"], "the newline is stripped"
+    assert cfglib.load().get("local").api_key == "sk-from-stdin"
+
+
+def test_auth_login_stdin_refuses_a_second_line(tmp_path, monkeypatch):
+    """`--api-key-stdin` promises one line, so two must not be merged or ignored."""
+    from oh import config as cfglib
+
+    seen = _login_harness(monkeypatch, tmp_path)
+
+    result = CliRunner().invoke(
+        main,
+        ["auth", "login", "--host", "http://localhost:18000", "--api-key-stdin"],
+        input="first-key\nsecond-key\n",
+    )
+
+    assert result.exit_code == 2
+    assert "reads exactly one line" in result.output
+    assert "first-key" not in result.output and "second-key" not in result.output
+    assert seen["verified"] == [], "nothing is verified"
+    assert cfglib.load().hosts == {}, "nothing is written"
+
+
+def test_auth_login_refuses_both_key_flags(tmp_path, monkeypatch):
+    seen = _login_harness(monkeypatch, tmp_path)
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "auth",
+            "login",
+            "--host",
+            "http://localhost:18000",
+            "--api-key",
+            "k",
+            "--api-key-stdin",
+        ],
+        input="other\n",
+    )
+
+    assert result.exit_code == 2
+    assert "only one of --api-key, --api-key-stdin" in result.output
+    assert seen["verified"] == []
+
+
+@pytest.mark.parametrize(
+    ("argv", "stdin"),
+    [
+        (["--api-key", ""], None),
+        (["--api-key", "  "], None),
+        (["--api-key-stdin"], ""),
+        (["--api-key-stdin"], " \n"),
+    ],
+)
+def test_auth_login_refuses_an_empty_key(tmp_path, monkeypatch, argv, stdin):
+    """An empty key must not fall through to key discovery and log in anyway."""
+    from oh import config as cfglib
+
+    seen = _login_harness(monkeypatch, tmp_path)
+
+    result = CliRunner().invoke(
+        main, ["auth", "login", "--host", "http://localhost:18000", *argv], input=stdin
+    )
+
+    assert result.exit_code == 2
+    assert "was empty" in result.output
+    assert seen["verified"] == []
+    assert cfglib.load().hosts == {}
+
+
 # -- parent/child tree -----------------------------------------------------
 
 

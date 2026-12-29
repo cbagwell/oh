@@ -79,13 +79,48 @@ def http_client(timeout: float = 15.0) -> httpx.Client:
 
 
 def read_api_key(api_key: str | None, stdin: bool, env_var: str | None) -> str | None:
-    if api_key:
-        return api_key.strip()
-    if stdin:
-        return sys.stdin.read().strip() or None
-    if env_var:
-        return os.environ.get(env_var, "").strip() or None
-    return None
+    """The credential named by the flags, or None when none was given.
+
+    None lets the caller fall back to discovery or a prompt. An empty value is
+    refused rather than installed: it would fail verification with a message
+    about the host, pointing the user at the wrong thing.
+    `--api-key-stdin` reads exactly one line: a second non-empty line means the
+    pipe carried something other than one key (a file of keys, or a stray
+    paste), and guessing which line is the credential would be worse than
+    refusing.
+    """
+    given = [
+        flag
+        for flag, present in (
+            ("--api-key", api_key is not None),
+            ("--api-key-stdin", stdin),
+            ("--token-env", bool(env_var)),
+        )
+        if present
+    ]
+    if len(given) > 1:
+        raise UsageError(f"pass only one of {', '.join(given)}")
+    if not given:
+        return None
+    if api_key is not None:
+        key = api_key.strip()
+    elif stdin:
+        key = sys.stdin.readline().strip()
+        if sys.stdin.readline().strip():
+            raise UsageError(
+                "--api-key-stdin reads exactly one line; stdin carried more "
+                "(pipe one key, or pass --api-key)"
+            )
+    else:
+        key = (os.environ.get(env_var) or "").strip()
+        if not key:
+            raise UsageError(
+                f"--token-env {env_var} is not set; export it (or pass --api-key) "
+                "so the credential can be verified"
+            )
+    if not key:
+        raise UsageError(f"{given[0]} was empty; pass the API key to install")
+    return key
 
 
 def source_for(stdin: bool, env_var: str | None) -> str | None:
