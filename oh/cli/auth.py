@@ -55,35 +55,6 @@ def _check_credential_flags(api_key: str | None, stdin: bool, token_env: str | N
         )
 
 
-def _read_supplied_key(api_key: str | None, stdin: bool) -> str | None:
-    """The key given on the command line, or None when neither flag was used.
-
-    An empty value is refused rather than installed: it would fail verification
-    with a message about the host, pointing the user at the wrong thing.
-    `--api-key-stdin` reads exactly one line: a second non-empty line means the
-    pipe carried something other than one key (a file of keys, or a stray
-    paste), and guessing which line is the credential would be worse than
-    refusing.
-    """
-    if api_key is not None and stdin:
-        raise UsageError("pass only one of --api-key, --api-key-stdin")
-    if api_key is None and not stdin:
-        return None
-    flag = "--api-key" if api_key is not None else "--api-key-stdin"
-    if api_key is not None:
-        key = api_key.strip()
-    else:
-        key = sys.stdin.readline().strip()
-        if sys.stdin.readline().strip():
-            raise UsageError(
-                "--api-key-stdin reads exactly one line; stdin carried more "
-                "(pipe one key, or pass --api-key)"
-            )
-    if not key:
-        raise UsageError(f"{flag} was empty; pass the API key to install")
-    return key
-
-
 def _device_authorize(base: str, no_browser: bool) -> str:
     """Run the OAuth device flow and return the token it issues."""
     with ui.console.status("Waiting for authorization…", spinner="dots"):
@@ -158,7 +129,9 @@ def _retire_old_key(
 @click.option("--host", "host_url", help="Base URL. Omit to auto-discover a local agent server.")
 @click.option("--name", help="Host name (alias) used by other commands.")
 @click.option("--api-key", help="Credential. Local: session key. Cloud: an API key.")
-@click.option("--api-key-stdin", is_flag=True, help="Read the credential from stdin.")
+@click.option(
+    "--api-key-stdin", is_flag=True, help="Read exactly one line from stdin as the credential."
+)
 @click.option("--token-env", help="Read the credential from this env var at use time (not stored).")
 @click.option(
     "--kind", type=click.Choice(["local", "cloud"]), help="Force the protocol (inferred otherwise)."
@@ -365,7 +338,7 @@ def auth_refresh(
     # still in hand, a host that predates `key_id` can say which key it is.
     old_key_id = host.key_id if host.key_id is not None else _probe_key_id(host)
 
-    supplied = _read_supplied_key(api_key, api_key_stdin)
+    supplied = read_api_key(api_key, api_key_stdin)
     if supplied is None:
         method = "device"
         key = _device_authorize(host.host, no_browser)

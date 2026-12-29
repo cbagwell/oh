@@ -4993,6 +4993,228 @@ def test_auth_login_accepts_the_bare_agent_server_explicitly(tmp_path, monkeypat
     assert cfglib.load().get("local").host == "http://localhost:18000"
 
 
+# -- credential flags read stdin the same way ------------------------------
+
+LOGIN_KEY = "local_0123456789abcdef0123456789"
+
+
+def _login_harness(tmp_path, monkeypatch):
+    """A local agent server whose routes are fakes; records the keys verified."""
+    import httpx
+
+    from oh import auth as authlib
+    from oh.cli import auth as auth_cli
+
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+    seen = {"verified": []}
+
+    def handler(request):
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json={"version": "1.0", "title": "OpenHands Agent Server"})
+        if request.url.path == "/api/settings":
+            return httpx.Response(200, json={})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    def transport():
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(auth_cli, "http_client", lambda timeout=15.0: transport())
+    real_verify = authlib.verify
+
+    def verify(host_obj, key=None):
+        seen["verified"].append(key)
+        return real_verify(host_obj, key, client=transport())
+
+    monkeypatch.setattr(authlib, "verify", verify)
+    return seen
+
+
+@pytest.mark.parametrize("stdin", [LOGIN_KEY + "\n", LOGIN_KEY])
+def test_auth_login_reads_one_key_from_stdin(tmp_path, monkeypatch, stdin):
+    """A piped key is the credential, with or without its trailing newline."""
+    from oh import config as cfglib
+
+    seen = _login_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main,
+        ["auth", "login", "--host", "http://localhost:18000", "--api-key-stdin"],
+        input=stdin,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["verified"] == [LOGIN_KEY], "the newline is stripped, not part of the key"
+    assert cfglib.load().get("local").api_key == LOGIN_KEY
+
+
+def test_auth_login_refuses_a_second_line(tmp_path, monkeypatch):
+    """A file of keys must not have one line guessed as the credential."""
+    from oh import config as cfglib
+
+    seen = _login_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main,
+        ["auth", "login", "--host", "http://localhost:18000", "--api-key-stdin"],
+        input="k1\nk2\n",
+    )
+
+    assert result.exit_code == 2
+    assert "--api-key-stdin reads exactly one line" in result.output
+    assert "k1" not in result.output and "k2" not in result.output
+    assert seen["verified"] == [], "nothing is verified"
+    assert not cfglib.load().hosts, "nothing is written"
+
+
+@pytest.mark.parametrize("stdin", ["", "\n", " \n"])
+def test_auth_login_refuses_an_empty_stdin(tmp_path, monkeypatch, stdin):
+    """Empty stdin is refused, not stored and not left to the device flow."""
+    from oh import config as cfglib
+
+    seen = _login_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main,
+        ["auth", "login", "--host", "http://localhost:18000", "--api-key-stdin"],
+        input=stdin,
+    )
+
+    assert result.exit_code == 2
+    assert "--api-key-stdin was empty" in result.output
+    assert seen["verified"] == []
+    assert not cfglib.load().hosts
+
+
+def test_auth_login_reads_one_key_from_a_redirected_file(tmp_path):
+    """`< key.txt` is a redirect, not a pipe: it still carries exactly one line."""
+    import subprocess
+    import sys
+
+    key_file = tmp_path / "key.txt"
+    key_file.write_text(LOGIN_KEY + "\n")
+
+    with key_file.open() as stdin:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "oh",
+                "auth",
+                "login",
+                "--host",
+                "http://127.0.0.1:9",
+                "--api-key-stdin",
+            ],
+            stdin=stdin,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    # The reader accepted the line; the failure is the unreachable host behind it.
+    assert result.returncode == 4, result.stderr
+    assert "reads exactly one line" not in result.stderr
+
+
+def test_auth_login_refuses_a_second_line_in_a_real_pipe():
+    """The reported repro, end to end: two lines must exit 2 before any request."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "oh",
+            "auth",
+            "login",
+            "--host",
+            "http://127.0.0.1:9",
+            "--api-key-stdin",
+        ],
+        input="k1\nk2\n",
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert "--api-key-stdin reads exactly one line" in result.stderr
+    assert "k1" not in result.stdout + result.stderr
+    assert "k2" not in result.stdout + result.stderr
+
+
+def test_auth_login_api_key_flag_is_unchanged(tmp_path, monkeypatch):
+    """`--api-key` still wins on its own and never touches stdin."""
+    from oh import config as cfglib
+
+    seen = _login_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main, ["auth", "login", "--host", "http://localhost:18000", "--api-key", LOGIN_KEY]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["verified"] == [LOGIN_KEY]
+    assert cfglib.load().get("local").api_key == LOGIN_KEY
+
+
+def test_auth_login_token_env_still_references_the_variable(tmp_path, monkeypatch):
+    from oh import config as cfglib
+
+    monkeypatch.setenv("OH_LOGIN_KEY", LOGIN_KEY)
+    seen = _login_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main, ["auth", "login", "--host", "http://localhost:18000", "--token-env", "OH_LOGIN_KEY"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["verified"] == [LOGIN_KEY], "the credential is still verified at login"
+    host = cfglib.load().get("local")
+    assert host.source == "env:OH_LOGIN_KEY"
+    assert host.api_key is None, "the variable is read at use time, not copied into the config"
+
+
+def test_auth_login_refuses_both_key_flags(tmp_path, monkeypatch):
+    seen = _login_harness(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "auth",
+            "login",
+            "--host",
+            "http://localhost:18000",
+            "--api-key",
+            "k",
+            "--api-key-stdin",
+        ],
+        input="other\n",
+    )
+
+    assert result.exit_code == 2
+    assert "only one of" in result.output
+    assert seen["verified"] == []
+
+
+def test_read_api_key_is_the_one_reader_both_commands_use(monkeypatch):
+    """`auth login` and `auth refresh` share one reader, so they refuse alike."""
+    import io
+    import sys
+
+    from oh.cli.auth import read_api_key
+    from oh.cli.common import UsageError
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("k1\nk2\n"))
+    with pytest.raises(UsageError) as exc:
+        read_api_key(None, True)
+    assert str(exc.value) == (
+        "--api-key-stdin reads exactly one line; stdin carried more "
+        "(pipe one key, or pass --api-key)"
+    )
+
+
 # -- parent/child tree -----------------------------------------------------
 
 

@@ -444,7 +444,9 @@ payload — identify it by `key_id`, and use `ui.masked` if text must show
 something of it. `--api-key` lands in shell history and the process list, so its
 help text points at `--api-key-stdin`, which reads exactly one line and strips
 it — a second non-empty line is refused, because a pipe carrying more than one
-key must not have one of them guessed as the credential.
+key must not have one of them guessed as the credential. `auth login` reads its
+credential through the same `common.read_api_key`, so the two commands cannot
+drift on what stdin may carry.
 
 **One status column.** `conv list` shows a single STATUS word per conversation,
 from `Conversation.display_status()`: `archived` (the tag, or a MISSING sandbox),
