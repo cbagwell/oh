@@ -31,6 +31,8 @@ uv tool install .       # optional: put `oh` on PATH
 oh auth login                          # finds a running agent-canvas and uses its key
 oh auth login --host https://app.all-hands.dev   # cloud, via browser device flow
 oh auth login --host https://openhands.acme.internal --name acme   # self-hosted Enterprise
+# a server you started by hand: say where it is, pipe its session key (OH_SESSION_API_KEYS_0)
+echo $AGENT_SERVER_API_KEY | oh auth login --host http://localhost:18000 --api-key-stdin
 oh auth status                         # every host, checked live
 oh auth switch acme                    # move the current host
 oh auth refresh                        # renew the current host's token in place
