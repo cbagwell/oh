@@ -87,6 +87,10 @@ Data, in `oh/`:
   resolution, exception types
 - `ui.py`, `render.py` — tables, colours, chat rendering
 
+The README image, `docs/conv-list-tree.svg`, is generated from the real
+`conv list --tree` rendering code with fabricated data: regenerate it with
+`uv run python docs/conv-list-screenshot.py`, never by hand.
+
 Two planes means two implementations of most things: put the shared shape on
 `base.Target` and implement it in both planes, or say in the code why one plane
 cannot.

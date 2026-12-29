@@ -6,6 +6,8 @@ server).
 Pre-1.0. Conversation, sandbox, resource and LLM-key commands are implemented;
 settings/profile editing is deliberately not (that API surface is still moving).
 
+![oh conv list --tree](https://raw.githubusercontent.com/cbagwell/oh/main/docs/conv-list-tree.svg)
+
 ## Install
 
 ```bash
