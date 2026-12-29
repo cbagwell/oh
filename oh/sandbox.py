@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 
 from .config import normalize_url
-from .errors import InvalidArgument, TargetError
+from .errors import TargetError
 from .models import LifecycleOutcome
 from .transport import send, stream
 
@@ -42,46 +42,22 @@ def _with_editor_token(url: str, token: str) -> str:
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
-def parse_vscode_base(value: str) -> str:
-    """A `--vscode-base` value, normalised, as an origin plus optional path.
-
-    A query or fragment is refused rather than silently dropped: only scheme,
-    host and path can survive into the printed URL.
-    """
-    base = normalize_url(value)
-    parts = urlsplit(base)
-    if parts.query or parts.fragment:
-        raise InvalidArgument(
-            f"--vscode-base {value!r} must be an origin, optionally with the "
-            "editor's path; drop the query and fragment"
-        )
-    return base
-
-
 def _origin(url: str) -> str:
     parts = urlsplit(url)
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _served_at(url: str, base: str) -> str:
-    """`url` moved to `base`'s origin, keeping the path the server served it at.
+def _served_at(url: str, origin: str) -> str:
+    """`url` moved to `origin`, keeping the path the server served it at.
 
     The agent server appends its own `vscode_base_path` to whatever origin it is
     given (`VSCodeService.get_vscode_url`), and the deployment in front of it —
     agent-canvas routes `<origin>/vscode` to the editor port — is the only thing
     that knows that origin. Swapping the origin and keeping the path means the
-    prefix can never be doubled or invented; a path the server does not serve is
-    refused instead of guessed at, since it would 404.
+    prefix can never be doubled or invented.
     """
-    target = urlsplit(base)
+    target = urlsplit(origin)
     served = urlsplit(url)
-    served_path = served.path.rstrip("/") or "/"
-    if target.path.rstrip("/") not in ("", served_path):
-        raise InvalidArgument(
-            f"--vscode-base {base} has the path {target.path!r}, but this editor "
-            f"is served at {served_path!r}; pass {target.scheme}://{target.netloc} "
-            f"or {target.scheme}://{target.netloc}{served_path.rstrip('/')}"
-        )
     return urlunsplit(served._replace(scheme=target.scheme, netloc=target.netloc))
 
 
@@ -292,7 +268,7 @@ class Sandbox:
         self._request("POST", f"/api/conversations/{conversation_id}/interrupt")
         return LifecycleOutcome(True)
 
-    def vscode_url(self, base: str | None = None) -> str | None:
+    def vscode_url(self, raw: bool = False) -> str | None:
         """The sandbox editor's URL, carrying the editor's own `tkn`.
 
         The public URL the platform publishes ("exposed URL") is the one the
@@ -316,25 +292,30 @@ class Sandbox:
         be fronted by the origin `oh` was given. One that advertises none
         (`<port>/?tkn=…`, a bare agent server with no `vscode_base_path`) keeps
         its own URL — that port is reachable where `oh` runs, and there is no
-        editor path at the origin to point at. `--vscode-base` names an origin
-        `oh` was not given either way.
+        editor path at the origin to point at.
+
+        `raw` prints the server's answer exactly as it came, for someone running
+        their own agent server who publishes the editor's port. It is local only:
+        on cloud the editor is reachable only through the exposed URL, and the
+        agent server's own answer is an internal `localhost:<port>` address, so
+        there is nothing to pass through — `conv open` refuses the flag there.
         """
         params = {"workspace_dir": self.working_dir} if self.working_dir else None
         payload = self._request("GET", "/api/vscode/url", params=params).json()
         internal = payload.get("url") if isinstance(payload, dict) else None
+        if not isinstance(internal, str) or not internal:
+            internal = None
+        if raw:
+            return internal
         public = self.exposed_urls.get("VSCODE")
         if public:
             token = _editor_token(internal)
-            if not token:
-                return None
-            url = _with_editor_token(public, token)
-        elif isinstance(internal, str) and internal:
-            url = internal
-        else:
+            return _with_editor_token(public, token) if token else None
+        if not internal:
             return None
         # Only a server that advertises a prefix is assumed to be fronted by the
         # origin `oh` was given; without one there is no editor path to point at
         # and its own port is reachable where `oh` runs.
-        fronted = bool(urlsplit(url).path.strip("/"))
-        base = base or (_origin(self.base) if fronted and not public else None)
-        return _served_at(url, base) if base else url
+        if not urlsplit(internal).path.strip("/"):
+            return internal
+        return _served_at(internal, _origin(self.base))

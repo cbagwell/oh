@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from oh.config import Host
-from oh.targets import CloudTarget, InvalidArgument, LocalTarget, NotReady, Sandbox
+from oh.targets import CloudTarget, LocalTarget, NotReady, Sandbox
 
 
 def make_client(handler):
@@ -145,82 +145,6 @@ def test_sandbox_vscode_public_url_without_a_tkn_gains_one():
     assert url == "https://public/?tkn=editor-token&folder=%2Fworkspace"
 
 
-def test_sandbox_vscode_base_is_an_origin():
-    """`--vscode-base` swaps the origin only; the served path comes with it.
-
-    A container that routes `<origin>/vscode` to the editor port is the setup
-    this is for: the agent server's own answer says the editor lives at
-    `/vscode` and the deployment says which origin serves it.
-    """
-    editor_url = "http://localhost:19000/vscode/?tkn=editor-token&folder=%2Fworkspace"
-
-    def handler(request):
-        return httpx.Response(200, json={"url": editor_url})
-
-    with make_client(handler) as client:
-        sandbox = Sandbox(
-            "http://localhost:18000",
-            "sk",
-            "c1",
-            client=client,
-            working_dir="/workspace",
-        )
-        url = sandbox.vscode_url("http://localhost:8000")
-
-    assert url == "http://localhost:8000/vscode/?tkn=editor-token&folder=%2Fworkspace"
-
-
-def test_sandbox_vscode_base_accepts_the_served_path():
-    """`http://host/vscode` normalises to the same URL as `http://host`."""
-    editor_url = "http://localhost:19000/vscode/?tkn=editor-token&folder=%2Fworkspace"
-
-    def handler(request):
-        return httpx.Response(200, json={"url": editor_url})
-
-    with make_client(handler) as client:
-        sandbox = Sandbox("http://localhost:18000", "sk", "c1", client=client)
-        with_base = sandbox.vscode_url("http://localhost:8000")
-        with_path = sandbox.vscode_url("http://localhost:8000/vscode")
-
-    assert with_path == with_base
-    assert with_path == "http://localhost:8000/vscode/?tkn=editor-token&folder=%2Fworkspace"
-
-
-def test_sandbox_vscode_base_refuses_a_path_the_editor_is_not_served_at():
-    """A prefix `oh` would have to invent is refused, not guessed at."""
-
-    def handler(request):
-        return httpx.Response(200, json={"url": "http://localhost:19000/vscode/?tkn=t"})
-
-    with make_client(handler) as client:
-        sandbox = Sandbox("http://localhost:18000", "sk", "c1", client=client)
-        with pytest.raises(InvalidArgument) as exc:
-            sandbox.vscode_url("http://localhost:8000/editor")
-
-    assert "'/editor'" in str(exc.value)
-    assert "'/vscode'" in str(exc.value)
-    assert "http://localhost:8000/vscode" in str(exc.value)
-
-
-def test_sandbox_vscode_base_keeps_the_exposed_path_on_cloud():
-    """One flag, both planes: cloud keeps the exposed path and its folder."""
-    exposed = (
-        "https://vscode-abc.prod-runtime.all-hands.dev/vscode/"
-        "?tkn=session-api-key&folder=%2Fworkspace%2Fproject"
-    )
-
-    def handler(request):
-        return httpx.Response(200, json={"url": "http://localhost:60001/vscode/?tkn=editor-token"})
-
-    with make_client(handler) as client:
-        sandbox = Sandbox("https://rt", "sk", "c1", client=client, exposed_urls={"VSCODE": exposed})
-        url = sandbox.vscode_url("https://editor.example.com")
-
-    assert url == (
-        "https://editor.example.com/vscode/?tkn=editor-token&folder=%2Fworkspace%2Fproject"
-    )
-
-
 def test_sandbox_vscode_local_keeps_its_own_port_without_a_prefix():
     """A server advertising no prefix keeps its own URL: nothing is fronted.
 
@@ -309,29 +233,6 @@ def test_sandbox_vscode_local_rewrites_from_the_origin_only():
     with make_client(handler) as client:
         sandbox = Sandbox("http://host.example/canvas", "sk", "c1", client=client)
         assert sandbox.vscode_url() == "http://host.example/vscode/?tkn=t&folder=%2Fw"
-
-
-def test_sandbox_vscode_base_overrides_a_foreign_origin():
-    """The flag names an origin `oh` was not given, prefixed or not."""
-    editor_url = "http://localhost:19000/vscode/?tkn=t&folder=%2Fw"
-
-    def handler(request):
-        return httpx.Response(200, json={"url": editor_url})
-
-    with make_client(handler) as client:
-        sandbox = Sandbox("http://localhost:18000", "sk", "c1", client=client)
-        assert sandbox.vscode_url("https://editor.example.com") == (
-            "https://editor.example.com/vscode/?tkn=t&folder=%2Fw"
-        )
-
-    def bare_handler(request):
-        return httpx.Response(200, json={"url": "http://localhost:19000/?tkn=t"})
-
-    with make_client(bare_handler) as client:
-        sandbox = Sandbox("http://localhost:18000", "sk", "c1", client=client)
-        assert sandbox.vscode_url("https://editor.example.com") == (
-            "https://editor.example.com/?tkn=t"
-        )
 
 
 def test_sandbox_vscode_cloud_makes_one_request_and_keeps_the_exposed_host():

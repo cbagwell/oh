@@ -45,7 +45,7 @@ from .models import (  # noqa: F401  (re-exported)
     parse_timestamp,
     sandbox_label,
 )
-from .sandbox import Sandbox, parse_vscode_base  # noqa: F401  (re-exported)
+from .sandbox import Sandbox  # noqa: F401  (re-exported)
 from .transport import set_debug  # noqa: F401  (re-exported)
 
 

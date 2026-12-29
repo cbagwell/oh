@@ -678,12 +678,13 @@ def test_bad_tag_filter_is_a_usage_error(tmp_path, monkeypatch):
     assert "KEY=VALUE" in result.output
 
 
-def _fake_target(monkeypatch, target):
+def _fake_target(monkeypatch, target, kind="cloud"):
     """Point every CLI command at `target`, wherever the command lives.
 
     Each module binds `load_resolved` itself (`from .common import load_resolved`),
     so patching one module leaves the others reading the real config. Discover
     them instead of listing them, so moving a command cannot silently un-patch it.
+    `kind` is what a command reads off the resolved host to pick a plane.
     """
     import importlib
     import pkgutil
@@ -692,7 +693,7 @@ def _fake_target(monkeypatch, target):
     from oh.cli import __path__ as cli_path
 
     def resolved(_arg):
-        return SimpleNamespace(host=object())
+        return SimpleNamespace(host=SimpleNamespace(name="fake", kind=kind))
 
     patched = 0
     for info in pkgutil.iter_modules(cli_path):
@@ -3013,7 +3014,7 @@ def test_conv_open_vscode_derives_the_container_origin(monkeypatch):
                 client=httpx.Client(transport=httpx.MockTransport(handler)),
             )
 
-    _fake_target(monkeypatch, FakeTarget())
+    _fake_target(monkeypatch, FakeTarget(), kind="local")
 
     result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode"])
 
@@ -3021,17 +3022,14 @@ def test_conv_open_vscode_derives_the_container_origin(monkeypatch):
     assert result.stdout.strip() == ("http://localhost:8000/vscode/?tkn=editor-token&folder=%2Fw")
 
 
-def test_conv_open_vscode_base_prints_the_container_url(monkeypatch):
-    """The Podman shape: `--host` is the canvas origin that routes `/vscode`."""
+def test_conv_open_vscode_raw_prints_the_servers_url(monkeypatch):
+    """`--raw` is the escape for a local agent server whose editor port you publish."""
     import httpx
 
     def handler(request):
         return httpx.Response(
             200,
-            json={
-                "url": "http://localhost:19000/vscode/"
-                "?tkn=editor-token&folder=%2Fworkspace%2Fproject"
-            },
+            json={"url": "http://localhost:19000/vscode/?tkn=editor-token&folder=%2Fw"},
         )
 
     class FakeTarget(_FakeTargetBase):
@@ -3040,46 +3038,66 @@ def test_conv_open_vscode_base_prints_the_container_url(monkeypatch):
 
         def sandbox(self, conversation_id):
             return targets_mod.Sandbox(
-                "http://localhost:18000",
+                "http://localhost:8000",
                 "sk",
                 conversation_id,
                 client=httpx.Client(transport=httpx.MockTransport(handler)),
-                working_dir="/workspace/project",
             )
 
-    _fake_target(monkeypatch, FakeTarget())
+    _fake_target(monkeypatch, FakeTarget(), kind="local")
 
-    result = CliRunner().invoke(
-        main, ["conv", "open", "c1", "--vscode", "--vscode-base", "http://localhost:8000"]
-    )
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode", "--raw"])
 
     assert result.exit_code == 0, result.output
-    assert result.stdout.strip() == (
-        "http://localhost:8000/vscode/?tkn=editor-token&folder=%2Fworkspace%2Fproject"
-    )
+    assert result.stdout.strip() == "http://localhost:19000/vscode/?tkn=editor-token&folder=%2Fw"
 
 
-def test_conv_open_vscode_base_needs_vscode(monkeypatch):
+def test_conv_open_vscode_raw_prints_a_prefixless_url_too(monkeypatch):
+    """No prefix gate either: `--raw` rewrites nothing, prefixed or not."""
+    import httpx
+
+    def handler(request):
+        return httpx.Response(200, json={"url": "http://localhost:19000/?tkn=editor-token"})
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def sandbox(self, conversation_id):
+            return targets_mod.Sandbox(
+                "http://localhost:8000",
+                "sk",
+                conversation_id,
+                client=httpx.Client(transport=httpx.MockTransport(handler)),
+            )
+
+    _fake_target(monkeypatch, FakeTarget(), kind="local")
+
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode", "--raw"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == "http://localhost:19000/?tkn=editor-token"
+
+
+def test_conv_open_vscode_raw_is_local_only(monkeypatch):
+    """On cloud the answer is an internal address, so there is nothing to pass through."""
+    _fake_target(monkeypatch, _FakeTargetBase())
+
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode", "--raw"])
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "the agent server answers with an internal localhost address" in result.stderr
+
+
+def test_conv_open_vscode_raw_needs_vscode(monkeypatch):
     """It only means something for the editor, so it is a usage error alone."""
     _fake_target(monkeypatch, _FakeTargetBase())
 
-    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode-base", "http://x"])
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--raw"])
 
     assert result.exit_code == 2
     assert "--vscode" in result.stderr
-
-
-def test_conv_open_vscode_base_refuses_a_query(monkeypatch):
-    """Only an origin and a path can survive into the printed URL."""
-    _fake_target(monkeypatch, _FakeTargetBase())
-
-    result = CliRunner().invoke(
-        main,
-        ["conv", "open", "c1", "--vscode", "--vscode-base", "http://localhost:8000/?a=1"],
-    )
-
-    assert result.exit_code == 2
-    assert "query" in result.stderr
 
 
 def test_conv_open_vscode_without_a_server_is_a_clean_error(monkeypatch):
@@ -3091,7 +3109,7 @@ def test_conv_open_vscode_without_a_server_is_a_clean_error(monkeypatch):
         def __exit__(self, *_exc):
             return False
 
-        def vscode_url(self, base=None):
+        def vscode_url(self, raw=False):
             return None
 
     class FakeTarget(_FakeTargetBase):
