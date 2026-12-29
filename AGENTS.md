@@ -133,12 +133,14 @@ prefix the server advertises:** an answer with one (`<port>/vscode/?tkn=…`, wh
 a container serves) is assumed to be fronted by that origin; an answer without
 one (`<port>/?tkn=…`, a bare agent server with no `vscode_base_path`) keeps its
 own URL — that port is reachable where `oh` runs and there is no editor path at
-the origin to point at, so rewriting it would 404. `--vscode-base URL` names an
-origin `oh` was not given, prefixed or not: an origin, optionally with the served
-path, both normalising to the same URL, and refusing a query, a foreign path, or
-use without `--vscode`. For the same reason `auth login` without `--host` offers
-only the ingress (`config.LOCAL_CANDIDATES`): suggesting the bare agent server's
-port would walk a user into the one URL the gate leaves unrewritten. An explicit
+the origin to point at, so rewriting it would 404. `--raw` prints the server's
+answer verbatim instead — the escape for someone running their own agent server
+who publishes the editor's port — and is a usage error both on cloud, where the
+editor is reachable only through the exposed URL and the answer is an internal
+`localhost:<port>` address, and without `--vscode`. For the same reason
+`auth login` without `--host` offers only the ingress
+(`config.LOCAL_CANDIDATES`): suggesting the bare agent server's port would walk a
+user into the one URL the gate leaves unrewritten. An explicit
 `--host http://localhost:18000` still works.
 
 **Global flags.** `--json`, `--debug` and `--host` work before the group, on
