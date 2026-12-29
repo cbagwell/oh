@@ -22,7 +22,11 @@ CONFIG_VERSION = 1
 DEFAULT_CLOUD_HOST = "https://app.all-hands.dev"
 LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]"}
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,38}$")
-LOCAL_CANDIDATES = ("http://localhost:8000", "http://localhost:18000")
+# The agent-canvas ingress only: it is what routes `/vscode` to a local editor.
+# The bare agent server's own port (18000 by default) has no editor route, so
+# offering it steers `auth login` to a host where `conv open --vscode` breaks.
+# An explicit `--host` still reaches either.
+LOCAL_CANDIDATES = ("http://localhost:8000",)
 
 
 class ConfigError(Exception):

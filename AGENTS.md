@@ -107,6 +107,40 @@ is already right. `--cwd PATH` overrides and `--cwd ""` asks for the server
 default. Do not hardcode `/workspace/project` as a fallback: it is the server's
 job, and a wrong guess would break every cloud exec instead of one.
 
+**The editor URL's `tkn` is the editor's own token.** `conv open --vscode` prints
+the public URL the platform publishes (`exposed_urls["VSCODE"]`) with its `tkn`
+replaced by the one the agent server reports on `/api/vscode/url`, which is the
+token the editor process was started with (`VSCodeService.connection_token`,
+random per process since the switch to code-server). The `tkn` the app server
+puts in the exposed URL is the sandbox's *session API key* — valid while the
+editor was OpenVSCode, seeded from `config.session_api_keys` — and the editor's
+proxy answers 401 to it, so printing the exposed URL unchanged hands out a dead
+link. Keep the public host and `folder` and swap only the token, the way the web
+UI's `withEditorToken` does; never drop `tkn`, since a request with neither
+token nor cookie is a 401 too.
+
+**A local editor URL is the host origin plus the path the server served.** Local
+has no exposed URL: `/api/vscode/url` answers
+`http://localhost:<vscode_port>/<vscode_base_path>/?tkn=…` built from the
+configured port, and a container does not publish that port — agent-canvas routes
+`<origin>/vscode` to it instead. So `oh` takes scheme, host and port from the
+host it was pointed at (the REST call has just succeeded against it, and a
+browser reaches the same one) and keeps the path, `tkn` and `folder` exactly as
+the server answered: one request, no `base_url`, no prefix invented or doubled —
+the rewrite the UI makes with `base_url=window.location.origin`. The folder is
+the conversation's own `working_dir`, as the UI resolves it. **The gate is the
+prefix the server advertises:** an answer with one (`<port>/vscode/?tkn=…`, what
+a container serves) is assumed to be fronted by that origin; an answer without
+one (`<port>/?tkn=…`, a bare agent server with no `vscode_base_path`) keeps its
+own URL — that port is reachable where `oh` runs and there is no editor path at
+the origin to point at, so rewriting it would 404. `--vscode-base URL` names an
+origin `oh` was not given, prefixed or not: an origin, optionally with the served
+path, both normalising to the same URL, and refusing a query, a foreign path, or
+use without `--vscode`. For the same reason `auth login` without `--host` offers
+only the ingress (`config.LOCAL_CANDIDATES`): suggesting the bare agent server's
+port would walk a user into the one URL the gate leaves unrewritten. An explicit
+`--host http://localhost:18000` still works.
+
 **Global flags.** `--json`, `--debug` and `--host` work before the group, on
 the group, or on the command (`add_global_flags`). A command's own `--host`
 wins over the global one, then `OH_HOST`, then the configured current host.

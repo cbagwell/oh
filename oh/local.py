@@ -242,6 +242,7 @@ class LocalTarget(Target):
             resolve_key(self.host) or "",
             conversation.id,
             client=self.client,
+            working_dir=conversation.workspace,
         )
 
     def _patch_tags(self, conversation_id: str, merged: dict, patch: dict) -> None:
