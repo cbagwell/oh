@@ -2888,6 +2888,200 @@ def test_conv_open_prints_the_ui_url(monkeypatch):
     assert "https://app.example/c/1" in result.output
 
 
+def test_conv_open_vscode_cloud_prints_the_editor_token(monkeypatch):
+    """`--json` carries the URL the proxy accepts, not the session key."""
+    import httpx
+
+    def handler(request):
+        return httpx.Response(200, json={"url": "http://localhost:60001/?tkn=editor-token"})
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def sandbox(self, conversation_id):
+            return targets_mod.Sandbox(
+                "https://rt.example",
+                "session-api-key",
+                conversation_id,
+                client=httpx.Client(transport=httpx.MockTransport(handler)),
+                exposed_urls={
+                    "VSCODE": "https://vscode-abc.prod-runtime.all-hands.dev/"
+                    "?tkn=session-api-key&folder=%2Fworkspace%2Fproject"
+                },
+            )
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["--json", "conv", "open", "c1", "--vscode"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "conversation_id": "c1" * 16,
+        "url": "https://vscode-abc.prod-runtime.all-hands.dev/"
+        "?tkn=editor-token&folder=%2Fworkspace%2Fproject",
+    }
+
+
+def test_conv_open_vscode_disabled_editor_is_one_line_and_no_url(monkeypatch):
+    """A 503 from the editor route never half-prints a URL.
+
+    The deployment's own sentence survives, so "disabled" is not mistaken for a
+    transport fault, and stdout stays empty for a script that would open it.
+    """
+    import httpx
+
+    detail = "VSCode is disabled in configuration. Set enable_vscode=true to enable."
+
+    def handler(request):
+        return httpx.Response(503, json={"detail": detail})
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def sandbox(self, conversation_id):
+            return targets_mod.Sandbox(
+                "http://localhost:18000",
+                "sk",
+                conversation_id,
+                client=httpx.Client(transport=httpx.MockTransport(handler)),
+                working_dir="/workspace/project",
+            )
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode"])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert len(result.stderr.strip().splitlines()) == 1
+    assert detail in result.stderr
+
+
+def test_conv_open_vscode_missing_route_is_one_line_and_no_url(monkeypatch):
+    """A 404 from the editor route is an error, not a fallback to the exposed URL."""
+    import httpx
+
+    exposed = "https://vscode-abc.prod-runtime.all-hands.dev/?tkn=k&folder=%2Fworkspace"
+
+    def handler(request):
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def sandbox(self, conversation_id):
+            return targets_mod.Sandbox(
+                "https://rt.example",
+                "sk",
+                conversation_id,
+                client=httpx.Client(transport=httpx.MockTransport(handler)),
+                exposed_urls={"VSCODE": exposed},
+            )
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode"])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert len(result.stderr.strip().splitlines()) == 1
+    assert "/api/vscode/url" in result.stderr
+
+
+def test_conv_open_vscode_derives_the_container_origin(monkeypatch):
+    """No flag: the origin `--host` names replaces the editor's internal port."""
+    import httpx
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={"url": "http://localhost:19000/vscode/?tkn=editor-token&folder=%2Fw"},
+        )
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def sandbox(self, conversation_id):
+            return targets_mod.Sandbox(
+                "http://localhost:8000",
+                "sk",
+                conversation_id,
+                client=httpx.Client(transport=httpx.MockTransport(handler)),
+            )
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == ("http://localhost:8000/vscode/?tkn=editor-token&folder=%2Fw")
+
+
+def test_conv_open_vscode_base_prints_the_container_url(monkeypatch):
+    """The Podman shape: `--host` is the canvas origin that routes `/vscode`."""
+    import httpx
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "url": "http://localhost:19000/vscode/"
+                "?tkn=editor-token&folder=%2Fworkspace%2Fproject"
+            },
+        )
+
+    class FakeTarget(_FakeTargetBase):
+        def resolve_id(self, value):
+            return "c1" * 16
+
+        def sandbox(self, conversation_id):
+            return targets_mod.Sandbox(
+                "http://localhost:18000",
+                "sk",
+                conversation_id,
+                client=httpx.Client(transport=httpx.MockTransport(handler)),
+                working_dir="/workspace/project",
+            )
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(
+        main, ["conv", "open", "c1", "--vscode", "--vscode-base", "http://localhost:8000"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == (
+        "http://localhost:8000/vscode/?tkn=editor-token&folder=%2Fworkspace%2Fproject"
+    )
+
+
+def test_conv_open_vscode_base_needs_vscode(monkeypatch):
+    """It only means something for the editor, so it is a usage error alone."""
+    _fake_target(monkeypatch, _FakeTargetBase())
+
+    result = CliRunner().invoke(main, ["conv", "open", "c1", "--vscode-base", "http://x"])
+
+    assert result.exit_code == 2
+    assert "--vscode" in result.stderr
+
+
+def test_conv_open_vscode_base_refuses_a_query(monkeypatch):
+    """Only an origin and a path can survive into the printed URL."""
+    _fake_target(monkeypatch, _FakeTargetBase())
+
+    result = CliRunner().invoke(
+        main,
+        ["conv", "open", "c1", "--vscode", "--vscode-base", "http://localhost:8000/?a=1"],
+    )
+
+    assert result.exit_code == 2
+    assert "query" in result.stderr
+
+
 def test_conv_open_vscode_without_a_server_is_a_clean_error(monkeypatch):
 
     class FakeSandbox:
@@ -2897,7 +3091,7 @@ def test_conv_open_vscode_without_a_server_is_a_clean_error(monkeypatch):
         def __exit__(self, *_exc):
             return False
 
-        def vscode_url(self):
+        def vscode_url(self, base=None):
             return None
 
     class FakeTarget(_FakeTargetBase):
@@ -4740,6 +4934,45 @@ def test_auth_login_suggests_refresh_for_an_existing_host(tmp_path, monkeypatch)
 
     assert result.exit_code == 2
     assert "oh auth refresh cloud" in result.output
+
+
+def test_auth_login_accepts_the_bare_agent_server_explicitly(tmp_path, monkeypatch):
+    """Dropping 18000 from auto-detection must not drop support for it."""
+    import httpx
+
+    from oh import auth as authlib
+    from oh import config as cfglib
+    from oh.cli import auth as auth_cli
+
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+
+    def handler(request):
+        if request.url.path == "/api/settings":
+            return httpx.Response(200, json={})
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json={"version": "1.0", "title": "OpenHands Agent Server"})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    monkeypatch.setattr(
+        auth_cli,
+        "http_client",
+        lambda timeout=15.0: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    real_verify = authlib.verify
+    monkeypatch.setattr(
+        authlib,
+        "verify",
+        lambda host, key=None: real_verify(
+            host, key, client=httpx.Client(transport=httpx.MockTransport(handler))
+        ),
+    )
+
+    result = CliRunner().invoke(
+        main, ["auth", "login", "--host", "http://localhost:18000", "--api-key", "k"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert cfglib.load().get("local").host == "http://localhost:18000"
 
 
 # -- parent/child tree -----------------------------------------------------

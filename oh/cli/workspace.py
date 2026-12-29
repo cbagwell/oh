@@ -188,17 +188,35 @@ def file_put(
 @conv.command("open")
 @click.argument("conversation")
 @click.option("--vscode", is_flag=True, help="Print the sandbox VS Code URL instead of the UI URL.")
+@click.option(
+    "--vscode-base",
+    metavar="URL",
+    help=(
+        "Origin the sandbox editor is served from, when something in front of the "
+        "agent server routes it (agent-canvas serves /vscode there). Default: "
+        "the agent server's own editor port."
+    ),
+)
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.pass_context
 @handles_errors
-def open_cmd(ctx: click.Context, conversation: str, vscode: bool, host_arg: str | None) -> None:
+def open_cmd(
+    ctx: click.Context,
+    conversation: str,
+    vscode: bool,
+    vscode_base: str | None,
+    host_arg: str | None,
+) -> None:
     """Print a link to a conversation (or its sandbox editor)."""
+    if vscode_base and not vscode:
+        raise UsageError("--vscode-base only means something with --vscode")
+    base = targets.parse_vscode_base(vscode_base) if vscode_base else None
     resolved = load_resolved(host_arg)
     with targets.target_for(resolved.host) as target:
         conversation_id = target.resolve_id(conversation)
         if vscode:
             with target.sandbox(conversation_id) as sandbox:
-                url = sandbox.vscode_url()
+                url = sandbox.vscode_url(base)
             if not url:
                 raise click.ClickException("no VS Code server is running in this sandbox")
         else:

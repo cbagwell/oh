@@ -55,8 +55,18 @@ def test_html_200_is_not_a_local_host():
     assert kind is None
 
 
+def test_local_candidates_offer_only_the_ingress():
+    """18000 is the agent server's own port: REST works there, `/vscode` does not."""
+    from oh.config import LOCAL_CANDIDATES
+
+    assert LOCAL_CANDIDATES == ("http://localhost:8000",)
+
+
 def test_find_local_hosts_picks_first_match():
+    seen = []
+
     def handler(request):
+        seen.append(request.url.port)
         if request.url.host == "localhost" and request.url.port == 8000:
             if request.url.path == "/server_info":
                 return httpx.Response(200, json={"version": "1.0"})
@@ -65,6 +75,23 @@ def test_find_local_hosts_picks_first_match():
     with make_client(handler) as client:
         found = authlib.find_local_hosts(client)
     assert [url for url, _ in found] == ["http://localhost:8000"]
+    assert 18000 not in seen, "the bare agent server is reached only by an explicit --host"
+
+
+def test_find_local_hosts_ignores_a_live_agent_server_on_18000():
+    """Even one that answers `/server_info` there is not suggested."""
+
+    def handler(request):
+        if request.url.port == 18000 and request.url.path == "/server_info":
+            return httpx.Response(200, json={"version": "1.0"})
+        return httpx.Response(404, json={})
+
+    with make_client(handler) as client:
+        assert authlib.find_local_hosts(client) == []
+        # Explicit `--host` support is untouched: probing it still works.
+        kind, detail = authlib.probe(client, "http://localhost:18000")
+    assert kind == "local"
+    assert detail["version"] == "1.0"
 
 
 def test_resolve_key_file_and_env(tmp_path, monkeypatch):
