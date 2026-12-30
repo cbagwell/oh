@@ -174,25 +174,41 @@ deletion failed; a single id keeps its old output and error contract.
 
 A local agent server creates each conversation's workspace at
 `~/workspace/project/<id>`, and deleting the conversation leaves the directory
-behind. To find those, compare the conversation ids with what is on disk — note
-the directory name is the id **without** dashes:
+behind. To find those, walk the id-shaped directories under that root and ask
+the server about each one — note the directory name is the id **without**
+dashes:
 
 ```bash
-# 1. candidates: id-shaped directories with no conversation of that id
-comm -13 \
-  <(oh conv list --json --limit 1000 | jq -r '.conversations[].id | gsub("-"; "")' | LC_ALL=C sort) \
-  <(ls -1 ~/workspace/project | grep -E '^[0-9a-f]{32}$' | LC_ALL=C sort) > /tmp/orphans.txt
-
-# 2. confirm each one with the server, then print (do not run) the removals
-while read -r id; do
-  oh conv show "$id" >/dev/null 2>&1 || echo "rm -rf ~/workspace/project/$id"
-done < /tmp/orphans.txt
+# One directory at a time, two questions to the server, and a line is printed
+# only when both answers are "no": the id names no conversation (`conv show` is
+# a point lookup, so it answers even outside any --limit window; exit 1 means
+# no such conversation, and any other failure is no answer at all), and no
+# conversation reports a workspace here (a directory is named after a
+# conversation only when the server created it for that one conversation, so
+# two of them can share a project directory named after neither).
+for path in ~/workspace/project/*/; do
+  dir=${path%/}
+  name=${dir##*/}
+  [[ $name =~ ^[0-9a-f]{32}$ ]] || continue
+  id=${name:0:8}-${name:8:4}-${name:12:4}-${name:16:4}-${name:20:12}
+  oh conv show "$id" >/dev/null 2>&1
+  [ $? -eq 1 ] || continue
+  used=$(oh conv list --workspace "$name" --limit 1000 --ids) || continue
+  [ -z "$used" ] || continue
+  echo "rm -rf $dir"
+done
 ```
 
-`grep` keeps only id-shaped names, so unrelated checkouts in the same directory
-are ignored, and step 2 re-checks every candidate through `conv show` (exit code
-`1` means no such conversation) before anything is suggested for deletion.
-Review the output and `du -sh` the paths first; then run the lines you want.
+Only id-shaped names are considered, so other checkouts in the same directory
+are ignored, and nothing is removed for you: the lines are printed to review and
+run yourself. The second question is the one that keeps this safe — asking only
+whether the id exists would hand you `rm -rf` for a workspace two running
+conversations share under a name that is neither of their ids. `--workspace`
+matches a path fragment, so a partial hit keeps the directory instead of
+guessing. It also filters on the client, so `--limit` must exceed your
+conversation count: an empty answer from a window that is too short looks
+exactly like an orphan, and `--ids` stays quiet because nothing matched. Review
+the output and `du -sh` the paths first; then run the lines you want.
 
 ## Development
 

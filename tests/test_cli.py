@@ -1175,6 +1175,53 @@ def test_conv_list_ids_refuses_to_share_the_output_with_json(monkeypatch):
     assert "pick one" in result.output
 
 
+def test_conv_list_workspace_finds_the_conversation_using_a_shared_directory(monkeypatch):
+    """The README's orphan recipe asks this before suggesting `rm -rf`.
+
+    A directory is not an orphan just because no conversation is named after it:
+    two conversations can work in one shared project directory, and `conv show`
+    on that directory's name answers "no such conversation" for both. The
+    recipe's safety therefore rests on this question as well -- and on an empty
+    answer being exit 0 with nothing on stdout, which is what `[ -z "$(...)" ]`
+    reads.
+    """
+
+    shared = "/home/me/workspace/project/db15481403c043b89f0016277585e6e1"
+    dir_name = "db15481403c043b89f0016277585e6e1"  # the id shape, and no conversation's id
+
+    class FakeTarget(_FakeTargetBase):
+        SERVER_FILTERS = frozenset({"status"})
+
+        def _search(self, limit, page_id=None, params=None):
+            return [Conversation(id="c1" * 16, workspace=shared)], None
+
+        def count(self, filters):
+            return 1
+
+        def get(self, conversation_id):
+            raise targets_mod.NotFound(f"not found: {conversation_id}", status_code=404)
+
+    _fake_target(monkeypatch, FakeTarget(), kind="local")
+
+    # The answer the old recipe stopped at: the directory's name is no id.
+    alone = CliRunner().invoke(main, ["conv", "show", dir_name])
+    assert alone.exit_code == 1, alone.exit_code
+
+    in_use = CliRunner().invoke(
+        main, ["conv", "list", "--workspace", dir_name, "--limit", "1000", "--ids"]
+    )
+    assert in_use.exit_code == 0, in_use.output
+    assert in_use.stdout.split() == ["c1" * 16]
+    assert in_use.stderr == "", "a window wider than the catalog warns about nothing"
+
+    unused = CliRunner().invoke(
+        main, ["conv", "list", "--workspace", "f" * 32, "--limit", "1000", "--ids"]
+    )
+    assert unused.exit_code == 0, unused.output
+    assert unused.stdout == ""
+    assert unused.stderr == ""
+
+
 def test_conv_list_passes_metadata_filters(monkeypatch):
 
     seen = {}
