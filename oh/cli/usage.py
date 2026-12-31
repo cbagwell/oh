@@ -221,8 +221,15 @@ def _window_hint(shown: int, total: int | None, limit: int) -> None:
 
 @main.command("usage")
 @click.option("--host", "host_arg", help="Host name or URL.")
-@click.option("--since", help="Only conversations active since this time (7d, 12h, ISO date).")
-@click.option("--until", help="Only conversations active before this time.")
+@click.option(
+    "--since",
+    help="Only conversations active since this time (7d, 12h, 2m, mtd, ytd, ISO date).",
+)
+@click.option(
+    "--until",
+    help="Only conversations active before this time (7d, 12h, 2m, ISO date; "
+    "mtd/ytd belong to --since).",
+)
 @click.option(
     "--by",
     "group_by",
