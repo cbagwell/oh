@@ -11,9 +11,24 @@ from rich.text import Text
 
 from .. import render, subagents, targets, ui
 from ..errors import InvalidArgument, TargetError
-from ..usage import SUBAGENT_PREFIX, Tokens, Usage, abbr
+from ..usage import (
+    MONEY_DISCLAIMER,
+    Tokens,
+    Usage,
+    abbr,
+    amount_of,
+    breakdown_unavailable,
+    bucket_kind,
+    cost_json,
+    hit_rate,
+    model_label,
+    money_text,
+    split,
+    tokens_json,
+)
 from .common import (
     UsageError,
+    archived_partition,
     check_plane_filters,
     conversation_filters,
     conversation_json,
@@ -23,7 +38,7 @@ from .common import (
     short_workspace,
     truncate,
 )
-from .conv import _archived_label, _archived_partition, _snippet, conv
+from .conv import _archived_label, _snippet, conv
 from .workspace import _sandbox_for
 
 #: Execution statuses in which a delegation may still be producing usage. The
@@ -183,7 +198,7 @@ def conv_list(
         has_tags=has_tags,
         without_tags=without_tags,
         automations=automations,
-        archived=_archived_partition(archived, active),
+        archived=archived_partition(archived, active),
         children=False if roots else None,
         with_children=True if wants_children else None,
     )
@@ -543,7 +558,7 @@ def conv_find(
         has_tags=has_tags,
         without_tags=without_tags,
         automations=automations,
-        archived=_archived_partition(archived, active),
+        archived=archived_partition(archived, active),
         # A search has to reach every conversation the plane can name, and the
         # cloud app server leaves sub-conversations out of a search by default.
         with_children=True,
@@ -1084,66 +1099,32 @@ def conv_subagents(
     ui.hint(f"oh conv logs {conversation_id[:8]}/<id> to read one")
 
 
-#: What a usage bucket key means, for a reader who has never seen one. Keys come
-#: from the SDK's LLM registry, so `task:<id>` is a delegated sub-agent (its usage
-#: only lands here once the task ends) and `condenser` is the condenser's own
-#: spend. `default` is the LLM's own default usage id, i.e. the agent itself.
-#: Unknown keys are shown verbatim rather than guessed at.
-_BUCKET_KINDS = {
-    "default": "agent",
-    "agent": "agent",
-    "condenser": "condenser",
-    "title": "title generation",
-    "acp-managed": "ACP agent",
-}
+def _by_was_given(ctx: click.Context) -> bool:
+    """Whether `--by` was typed, rather than defaulted.
 
-#: `model_name` uses this sentinel for a rollup that mixes models, so it is not a
-#: model and must not read like one — least of all next to a bucket of the same
-#: name.
-UNATTRIBUTED_MODEL = "default"
+    `--by` has a default (`bucket`), so `group_by` is always set; the payload only
+    grows a `by`/`groups` pair when the caller asked for a breakdown, which keeps
+    the default `--json` shape exactly as it was.
+    """
+    source = ctx.get_parameter_source("group_by")
+    return source is click.core.ParameterSource.COMMANDLINE
 
 
-def _bucket_kind(name: str) -> str:
-    """A human label for a usage bucket key."""
-    if name.startswith(SUBAGENT_PREFIX):
-        return "sub-agent"
-    if name.startswith("profile:"):
-        return "switched-in profile"
-    return _BUCKET_KINDS.get(name, "")
+def _usage_breakdown(usage: Usage, by: str) -> list[tuple[str, str, Tokens, dict[str, float]]]:
+    """The rows `--by` asks for: (key, annotation, tokens, money by currency).
 
-
-def _model_label(model: str) -> str:
-    """A snapshot's `model_name`, with the mixed-rollup sentinel named as such."""
-    if model == UNATTRIBUTED_MODEL:
-        return "unattributed"
-    return model or "unattributed"
-
-
-def _usage_breakdown(usage: Usage, by: str) -> list[tuple[str, str, Tokens, float]]:
-    """The rows `--by` asks for: (key, annotation, tokens, money-for-ordering)."""
-    grouped: dict[str, list] = {}
-    for name, tokens in usage.buckets.items():
-        if by == "model":
-            key, note = _model_label(usage.bucket_models.get(name) or ""), ""
-        elif by == "kind":
-            key, note = _bucket_kind(name) or name, ""
-        else:
-            key = name
-            kind = _bucket_kind(name)
-            # Only annotate when the label adds something: `condenser (condenser)`
-            # is noise, `default (agent)` is the whole point.
-            note = kind if kind and kind != name else ""
-        entry = grouped.setdefault(key, [note, Tokens(), 0.0])
-        entry[1] = entry[1] + tokens
-        entry[2] += usage.bucket_costs.get(name, 0.0)
-    return [(key, note, tokens, cost) for key, (note, tokens, cost) in grouped.items()]
-
-
-def _breakdown_unavailable(host_kind: str) -> str:
-    """Why there is no per-bucket split, in the plane's own terms."""
-    if host_kind == "cloud":
-        return "this plane reports one total, not a breakdown"
-    return "this record carries no per-bucket usage"
+    Built from `oh.usage.split`, so a row's money is the sum of its buckets' own
+    ledgers — the same arithmetic `oh usage` uses, and the same figure for the
+    same conversation. A row that spent nothing is dropped rather than printed at
+    zero, which is the rule `oh usage` follows for its groups too.
+    """
+    rows: list[tuple[str, str, Tokens, dict[str, float]]] = []
+    for key, (tokens, money) in split(usage, by).items():
+        if not tokens.total:
+            continue
+        note = bucket_kind(key) if by == "bucket" else ""
+        rows.append((key, "" if note == key else note, tokens, money))
+    return rows
 
 
 def _budget(usage: Usage) -> tuple[str | None, str | None, float | None]:
@@ -1238,7 +1219,7 @@ def conv_usage(
     `--by bucket` shows where the tokens went — the agent itself, the condenser,
     each delegated `task:<id>` sub-agent — which is the only usage signal a free
     model still moves. Cloud reports a single total and says so rather than
-    showing an empty table.
+    showing an empty table. For every conversation on the host, `oh usage`.
     """
     as_json = ctx.obj["json"]
     resolved = load_resolved(host_arg)
@@ -1254,13 +1235,35 @@ def conv_usage(
         }
         if usage and usage.buckets:
             payload["models"] = {
-                _model_label(name): sum(
+                model_label(name): sum(
                     tokens.total
                     for key, tokens in usage.buckets.items()
-                    if _model_label(usage.bucket_models.get(key) or "") == name
+                    if model_label(usage.bucket_models.get(key) or "") == name
                 )
-                for name in sorted({_model_label(model) for model in usage.bucket_models.values()})
+                for name in sorted({model_label(model) for model in usage.bucket_models.values()})
             }
+        if _by_was_given(ctx):
+            # The same rows the human view prints, in the shape `oh usage --json`
+            # uses for its groups (`conversations` is window-scoped, so it has no
+            # meaning here). Only when `--by` was typed: it has a default, and
+            # growing every payload would change the shape for callers that never
+            # asked for a breakdown. `models` above stays as it was — turning its
+            # values from a count into an object would break scripts.
+            payload["by"] = group_by
+            payload["groups"] = (
+                [
+                    {
+                        "key": key,
+                        "label": key,
+                        "tokens": tokens_json(tokens),
+                        "cache_hit_rate": hit_rate(tokens),
+                        **cost_json(money),
+                    }
+                    for key, _note, tokens, money in _usage_breakdown(usage, group_by)
+                ]
+                if usage
+                else []
+            )
         click.echo(jsonlib.dumps(payload, indent=2))
         return
 
@@ -1331,13 +1334,13 @@ def conv_usage(
     rows = _usage_breakdown(usage, group_by)
     ui.console.print()
     if not rows:
-        unavailable = _breakdown_unavailable(resolved.host.kind)
+        unavailable = breakdown_unavailable(resolved.host.kind)
         ui.console.print(f"[dim]  by {group_by} unavailable ({unavailable})[/]")
         return
     if sort_by == "cache":
         rows.sort(key=lambda row: row[2].cache_read, reverse=True)
     elif sort_by == "cost":
-        rows.sort(key=lambda row: row[3], reverse=True)
+        rows.sort(key=lambda row: amount_of(row[3]) or 0.0, reverse=True)
     else:
         rows.sort(key=lambda row: row[2].total, reverse=True)
     total_rows = len(rows)
@@ -1350,9 +1353,9 @@ def conv_usage(
     )
     head = Text()
     head.append(f"  by {group_by}".ljust(label_width + 2), style="dim")
-    head.append(f"{'tokens':>9}   {'share':>5}", style="dim")
+    head.append(f"{'tokens':>9}   {'share':>5}   {'cost':>14}", style="dim")
     ui.console.print(head)
-    for key, note, row_tokens, _cost in rows:
+    for key, note, row_tokens, row_money in rows:
         share = row_tokens.total / tokens.total if tokens.total else 0.0
         tail = f" ({note})" if note else ""
         key_width = max(8, label_width - len(tail))
@@ -1361,9 +1364,13 @@ def conv_usage(
         line.append(f"  {label:<{label_width}}")
         line.append(f"{abbr(row_tokens.total):>9}")
         line.append(f"   {share * 100:>4.1f}%", style="dim")
+        line.append(f"   {(money_text(row_money) or '-'):>14}")
         ui.console.print(line)
     if top is not None and total_rows > len(rows):
         ui.hint(f"showing {len(rows)} of {total_rows} rows — raise --top")
+    if usage.money() is not None:
+        ui.console.print()
+        ui.hint(MONEY_DISCLAIMER)
 
 
 @conv.command("logs")

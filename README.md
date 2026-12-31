@@ -72,6 +72,8 @@ oh conv find "squash all commits"   # which conversation was that?
 oh conv show 68c7d7ad            # short ids expand like git SHAs (and a trailing … is fine)
 oh conv show 68c7d7ad --json     # ... including `usage`: tokens, cache, price when priced
 oh conv usage 68c7d7ad          # where the tokens went: agent, sub-agents, condenser
+oh usage                         # spend and tokens across every conversation on the host
+oh usage --by model --since 7d   # where last week's spend went
 oh conv logs 68c7d7ad            # ends with what it cost: tokens, cache, price when priced
 oh conv logs 68c7d7ad --json     # raw events for scripts (no footer, nothing extra read)
 oh conv logs 68c7d7ad --tool terminal -xx   # the shell session, every line of output

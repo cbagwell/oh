@@ -5453,3 +5453,452 @@ def test_conv_show_prints_the_parent_of_a_child(monkeypatch):
     assert result.exit_code == 0, result.output
     assert "- parent: bbbbbbbb-2" in result.output
     assert "- children: -" in result.output
+
+
+# -- oh usage ----------------------------------------------------------------
+
+
+def _usage_record(
+    cid,
+    *,
+    model="openhands/deepseek-v4.1-flash",
+    tags=None,
+    buckets=None,
+    prompt=1000,
+    completion=100,
+    cache_read=0,
+    cost=0.0,
+    updated_at=None,
+):
+    """A conversation whose record carries usage: buckets for local, metrics for cloud."""
+    raw = {"id": cid}
+    if buckets is None:
+        metrics = {
+            "accumulated_token_usage": {
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "cache_read_tokens": cache_read,
+            }
+        }
+        if cost:
+            metrics["accumulated_cost"] = cost
+            metrics["cost_by_currency"] = {"USD": cost}
+        raw["metrics"] = metrics
+    else:
+        raw["stats"] = {"usage_to_metrics": buckets}
+    return Conversation(
+        id=cid,
+        title=f"title {cid[:4]}",
+        model=model,
+        tags=tags or {},
+        raw=raw,
+        updated_at=updated_at or "2026-12-31T00:00:00Z",
+    )
+
+
+def _usage_bucket(model, prompt, completion, cache_read=0, cost=0.0):
+    snapshot = {
+        "model_name": model,
+        "accumulated_token_usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "cache_read_tokens": cache_read,
+        },
+    }
+    if cost:
+        snapshot["accumulated_cost"] = cost
+        snapshot["cost_by_currency"] = {"USD": cost}
+    return snapshot
+
+
+def _usage_target(monkeypatch, records, *, total=None, kind="local"):
+    """Point `oh usage` at a fixed window, recording the filters it asked for."""
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        SERVER_FILTERS = frozenset({"since", "until"}) if kind == "cloud" else frozenset()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=100):
+            seen["filters"] = filters
+            # `Target.find` filters client-side; a fake that skipped `_matches`
+            # would make every partition look the same.
+            matched = [item for item in records if self._matches(item, filters)]
+            return matched[:limit]
+
+        def count(self, filters):
+            return len(records) if total is None else total
+
+    fake = FakeTarget()
+    fake.host.kind = kind
+    _fake_target(monkeypatch, fake, kind=kind)
+    return seen
+
+
+def test_usage_json_reports_tokens_money_and_what_is_unpriced(monkeypatch):
+    records = [
+        _usage_record("a" * 32, prompt=1000, completion=100, cost=0.5),
+        _usage_record("b" * 32, prompt=400, completion=40),
+    ]
+    _usage_target(monkeypatch, records, total=2)
+
+    result = CliRunner().invoke(main, ["usage", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["kind"] == "local"
+    assert payload["scanned"] == 2
+    assert payload["total"] == 2
+    assert payload["truncated"] is False
+    assert payload["usage"]["tokens"]["total"] == 1540
+    assert payload["usage"]["cost"] == {"amount": 0.5, "currency": "USD"}
+    assert payload["unpriced"] == {"conversations": 1, "tokens": 440}
+    assert payload["without_usage"] == 0
+
+
+def test_usage_json_prints_null_cost_rather_than_zero(monkeypatch):
+    _usage_target(monkeypatch, [_usage_record("a" * 32, prompt=900)], total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--json"])
+
+    payload = json.loads(result.output)
+    assert payload["usage"]["cost"] is None
+    assert "$" not in result.output
+
+
+def test_usage_summary_names_the_plane_the_count_and_the_unpriced_part(monkeypatch):
+    records = [
+        _usage_record("a" * 32, prompt=1000, cost=0.5),
+        _usage_record("b" * 32, prompt=400),
+    ]
+    _usage_target(monkeypatch, records, total=2)
+
+    result = CliRunner().invoke(main, ["usage"])
+
+    assert result.exit_code == 0, result.output
+    assert "agent-server · 2 conversations" in result.output
+    assert "$0.5000 USD (1 of 2 priced; 1 report no price)" in result.output
+    assert "500 tok across 1 conversation" in result.output
+
+
+def test_usage_by_model_uses_each_bucket_model(monkeypatch):
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={
+                "default": _usage_bucket("openhands/deepseek-v4.1-flash", 1_000_000, 10_000),
+                "condenser": _usage_bucket("openhands/glm-5.2", 20_000, 0),
+            },
+        )
+    ]
+    _usage_target(monkeypatch, records, total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "model"])
+
+    assert result.exit_code == 0, result.output
+    assert "MODEL" in result.output
+    assert "openhands/deepseek-v4.1-flash" in result.output
+    assert "openhands/glm-5.2" in result.output
+
+
+def test_usage_by_model_shows_money_when_the_conversation_has_one_model(monkeypatch):
+    """One model across the record's buckets: the whole cost is that model's."""
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={
+                "default": _usage_bucket("openhands/deepseek-v4.1-flash", 1_000_000, 10_000),
+                "condenser": _usage_bucket("openhands/deepseek-v4.1-flash", 20_000, 0, cost=0.25),
+            },
+        )
+    ]
+    _usage_target(monkeypatch, records, total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "model"])
+
+    assert result.exit_code == 0, result.output
+    assert "$0.2500 USD" in result.output
+    assert "*" not in result.output.split("MODEL", 1)[1]
+    assert "ran more than one" not in result.output
+
+
+def test_usage_by_model_splits_money_across_the_buckets_that_reported_it(monkeypatch):
+    """`ffb941ec`'s shape: the agent's session priced, the profile's not."""
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={
+                "default": _usage_bucket(
+                    "openhands/deepseek-v4-flash", 181_000, 1_200, cost=0.0268
+                ),
+                "profile:glm-5.2:abc": _usage_bucket("openhands/glm-5.2", 1_400_000, 9_000),
+            },
+        )
+    ]
+    _usage_target(monkeypatch, records, total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "model"])
+
+    assert result.exit_code == 0, result.output
+    lines = {
+        line.split()[0]: line
+        for line in result.output.splitlines()
+        if line.startswith("openhands/")
+    }
+    assert "$0.0268 USD" in lines["openhands/deepseek-v4-flash"]
+    # The session that reported no price shows no money, and no invented zero.
+    assert lines["openhands/glm-5.2"].rstrip().endswith("-")
+    assert "0.0000" not in result.output
+
+
+def test_usage_json_sums_each_models_own_buckets(monkeypatch):
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={
+                "default": _usage_bucket(
+                    "openhands/deepseek-v4-flash", 181_000, 1_200, cost=0.0268
+                ),
+                "condenser": _usage_bucket("openhands/deepseek-v4-flash", 71_000, 900, cost=0.0100),
+                "profile:glm-5.2:abc": _usage_bucket("openhands/glm-5.2", 1_400_000, 9_000),
+            },
+        )
+    ]
+    _usage_target(monkeypatch, records, total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "model", "--json"])
+
+    groups = {row["key"]: row for row in json.loads(result.output)["groups"]}
+    assert groups["openhands/deepseek-v4-flash"]["cost"] == {
+        "amount": 0.0368,
+        "currency": "USD",
+    }
+    assert groups["openhands/glm-5.2"]["cost"] is None
+
+
+def test_usage_shows_the_placeholder_model_as_recorded(monkeypatch):
+    """A session that never recorded a model keeps `default`, printed as recorded."""
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={
+                "my-agent": _usage_bucket("openhands/glm-5.2", 1_000_000, 10_000),
+                "task:task_00000001": _usage_bucket("default", 10_000, 500, cost=0.25),
+            },
+        )
+    ]
+    _usage_target(monkeypatch, records, total=1)
+
+    human = CliRunner().invoke(main, ["usage", "--by", "model"])
+    machine = CliRunner().invoke(main, ["usage", "--by", "model", "--json"])
+
+    assert human.exit_code == 0, human.output
+    # The recorded string is the row, not an invented category, and no hint is
+    # printed: the label is the data.
+    assert "default" in human.output
+    assert "unattributed" not in human.output
+    keys = {row["key"]: row["label"] for row in json.loads(machine.output)["groups"]}
+    assert keys["default"] == "default"
+    assert keys["openhands/glm-5.2"] == "openhands/glm-5.2"
+
+
+def test_usage_kind_labels_use_sdk_shapes_not_install_names(monkeypatch):
+    """An install's own usage ids print verbatim; only the SDK shapes are labelled."""
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={
+                "my-agent": _usage_bucket("m", 1_000_000, 10_000),
+                "condenser": _usage_bucket("m", 20_000, 0),
+                "task:t1": _usage_bucket("m", 5_000, 100),
+            },
+        )
+    ]
+    _usage_target(monkeypatch, records, total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "kind"])
+
+    assert result.exit_code == 0, result.output
+    assert "my-agent" in result.output
+    assert "condenser" in result.output
+    assert "sub-agent" in result.output
+    # No bucket is named `default`, so nothing assumes one exists.
+    assert "default" not in result.output
+
+
+def test_usage_by_kind_labels_the_buckets(monkeypatch):
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={
+                "default": _usage_bucket("m", 1_000_000, 10_000),
+                "task:task_00000001": _usage_bucket("m", 50_000, 1_000),
+                "condenser": _usage_bucket("m", 20_000, 0),
+            },
+        )
+    ]
+    _usage_target(monkeypatch, records, total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "kind"])
+
+    assert result.exit_code == 0, result.output
+    # `default` is printed as recorded; the shapes are what get a label.
+    for kind in ("default", "sub-agent", "condenser"):
+        assert kind in result.output
+
+
+def test_usage_by_conversation_shows_each_records_own_cost(monkeypatch):
+    records = [
+        _usage_record("a" * 32, prompt=1000, cost=0.5),
+        _usage_record("b" * 32, prompt=400),
+    ]
+    _usage_target(monkeypatch, records, total=2)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "conversation"])
+
+    assert result.exit_code == 0, result.output
+    assert "a" * 8 in result.output
+    assert "$0.5000 USD" in result.output
+    assert "title bbbb" in result.output
+
+
+def test_usage_default_partition_is_both_and_flags_narrow_it(monkeypatch):
+    records = [
+        _usage_record("a" * 32, prompt=1000),
+        _usage_record("b" * 32, prompt=400, tags={"archived": "true"}),
+    ]
+    seen = _usage_target(monkeypatch, records, total=2)
+
+    everything = CliRunner().invoke(main, ["usage", "--json"])
+    archived = CliRunner().invoke(main, ["usage", "--archived", "--json"])
+    active = CliRunner().invoke(main, ["usage", "--active", "--json"])
+
+    assert seen["filters"].archived is False
+    assert json.loads(archived.output)["scanned"] == 1
+    assert json.loads(active.output)["scanned"] == 1
+    assert json.loads(everything.output)["usage"]["tokens"]["total"] == 1600
+
+
+def test_usage_archived_and_active_are_mutually_exclusive():
+    result = CliRunner().invoke(main, ["usage", "--archived", "--active"])
+
+    assert result.exit_code == 2
+    assert "mutually exclusive" in result.output
+
+
+def test_usage_says_when_the_window_was_cut_short(monkeypatch):
+    records = [_usage_record("a" * 32), _usage_record("b" * 32)]
+    _usage_target(monkeypatch, records, total=9)
+
+    result = CliRunner().invoke(main, ["usage", "--limit", "2"])
+
+    assert result.exit_code == 0, result.output
+    assert "showing 2 of 9 total — raise --limit to 9 to reach them" in result.output
+
+
+def test_usage_with_a_client_side_window_cannot_promise_a_total(monkeypatch):
+    records = [_usage_record("a" * 32), _usage_record("b" * 32)]
+    _usage_target(monkeypatch, records, total=2)
+
+    result = CliRunner().invoke(main, ["usage", "--since", "7d", "--limit", "2", "--json"])
+
+    payload = json.loads(result.output)
+    assert payload["total"] is None
+    assert payload["truncated"] is False
+
+
+def test_usage_cloud_by_kind_says_the_plane_reports_one_total(monkeypatch):
+    records = [_usage_record("a" * 32, model="openhands/minimax-m2.5", prompt=900)]
+    _usage_target(monkeypatch, records, total=1, kind="cloud")
+
+    result = CliRunner().invoke(main, ["usage", "--by", "kind"])
+
+    assert result.exit_code == 0, result.output
+    assert "this plane reports one total, not a breakdown" in result.output
+
+
+def test_usage_on_an_empty_window_warns_and_exits_zero(monkeypatch):
+    _usage_target(monkeypatch, [], total=0)
+
+    human = CliRunner().invoke(main, ["usage"])
+    machine = CliRunner().invoke(main, ["usage", "--json"])
+
+    assert human.exit_code == 0, human.output
+    assert "no conversations in this window" in human.output
+    assert json.loads(machine.output)["usage"] is None
+
+
+def test_usage_rejects_an_unparsable_window():
+    result = CliRunner().invoke(main, ["usage", "--since", "nope"])
+
+    assert result.exit_code == 2
+    assert "cannot parse time" in result.output
+
+
+def test_usage_rejects_until_before_since():
+    result = CliRunner().invoke(main, ["usage", "--since", "2d", "--until", "3d"])
+
+    assert result.exit_code == 2
+    assert "--until must be after --since" in result.output
+
+
+def test_usage_says_where_the_money_came_from(monkeypatch):
+    """One line per run, under the table: the record does not say what was billed."""
+    _usage_target(monkeypatch, [_usage_record("a" * 32, prompt=1000, cost=0.5)], total=1)
+
+    result = CliRunner().invoke(main, ["usage"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("estimated from model pricing") == 1
+
+
+def test_usage_says_nothing_about_estimates_when_nothing_is_priced(monkeypatch):
+    _usage_target(monkeypatch, [_usage_record("a" * 32, prompt=900)], total=1)
+
+    result = CliRunner().invoke(main, ["usage"])
+
+    assert result.exit_code == 0, result.output
+    assert "$" not in result.output
+    assert "estimated from model pricing" not in result.output
+
+
+def test_conv_usage_and_oh_usage_agree_on_the_same_conversation(monkeypatch):
+    """One record, two commands: the same tokens, cache rate and money."""
+    record = _usage_record(
+        "a" * 32,
+        buckets={
+            "default": _usage_bucket("openhands/deepseek-v4.1-flash", 1_000_000, 10_000, 900_000),
+            "condenser": _usage_bucket("openhands/deepseek-v4.1-flash", 20_000, 0, cost=0.25),
+        },
+    )
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_conversation(self, value):
+            return record
+
+        def find(self, filters, limit=100):
+            return [record]
+
+        def count(self, filters):
+            return 1
+
+    _fake_target(monkeypatch, FakeTarget(), kind="local")
+
+    one = json.loads(CliRunner().invoke(main, ["conv", "usage", "a" * 32, "--json"]).output)
+    many = json.loads(CliRunner().invoke(main, ["usage", "--by", "conversation", "--json"]).output)
+    group = many["groups"][0]
+
+    assert one["usage"]["tokens"] == group["tokens"]
+    assert one["usage"]["cache_hit_rate"] == group["cache_hit_rate"]
+    assert one["usage"]["cost"] == group["cost"]

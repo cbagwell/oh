@@ -1,0 +1,356 @@
+"""`oh usage`: what a window of conversations consumed, on either plane.
+
+Every number comes from the records `conv list` already fetches, so the command
+costs one page walk and no per-conversation request. The rules it inherits from
+`oh/usage.py` are the point of it: tokens are the resolved input total (a cached
+read is not counted twice), money is printed only when a record reports it, and a
+cut-short window says so instead of passing for a total.
+"""
+
+from __future__ import annotations
+
+import json as jsonlib
+from dataclasses import dataclass, field
+
+import click
+
+from .. import targets, ui
+from ..usage import (
+    MONEY_DISCLAIMER,
+    Total,
+    abbr,
+    attributable,
+    breakdown_unavailable,
+    cost_json,
+    tokens_json,
+)
+from .common import (
+    UsageError,
+    archived_partition,
+    conversation_filters,
+    handles_errors,
+    kind_label,
+    load_resolved,
+    main,
+    short_time,
+    truncate,
+)
+
+#: How many kinds the summary lists before it stops counting them.
+_KINDS_SHOWN = 4
+
+
+def _scope_line(target: targets.Target, total: Total, archived: bool | None) -> str:
+    """`local · 15 conversations`, naming the partition only when a flag asked."""
+    count = total.conversations + total.without_usage
+    if archived is True:
+        noun = "archived conversation" if count == 1 else "archived conversations"
+    elif archived is False:
+        noun = "active conversation" if count == 1 else "active conversations"
+    else:
+        noun = "conversation" if count == 1 else "conversations"
+    return f"{kind_label(target.host.kind)} · {count} {noun}"
+
+
+def _cost_line(total: Total) -> str:
+    """`$0.1243 USD (7 of 15 priced; 8 report no price)`, or why there is no money.
+
+    Never a currency symbol for an unpriced window: a free model and an
+    unpublished price look the same on the record, so the only honest figure is
+    the count of records that did report one.
+    """
+    counted = total.conversations
+    if not counted:
+        return "nothing to price"
+    money = total.money()
+    if money is not None:
+        return f"{money} ({total.priced} of {counted} priced; {total.unpriced} report no price)"
+    if total.priced:
+        # Mixed currencies: there is no single amount to print even though some
+        # records are priced, so say which part is which.
+        return f"mixed currencies ({total.priced} of {counted} priced)"
+    return f"unpriced — no price reported for any of the {counted}"
+
+
+def _kinds_line(groups: dict[str, Total]) -> str | None:
+    """`agent 199.1M · condenser 292K`, the four biggest kinds that spent anything."""
+    spent = [(key, group.tokens.total) for key, group in groups.items() if group.tokens.total]
+    if not spent:
+        return None
+    parts = [f"{key} {abbr(size)}" for key, size in spent[:_KINDS_SHOWN]]
+    if len(spent) > _KINDS_SHOWN:
+        parts.append(f"+{len(spent) - _KINDS_SHOWN} more")
+    return " · ".join(parts)
+
+
+def _summary_lines(
+    target: targets.Target,
+    total: Total,
+    kinds: dict[str, Total],
+    archived: bool | None,
+) -> list[str]:
+    tokens = total.tokens
+    cache = total.cache_hit_rate
+    lines = [
+        _scope_line(target, total, archived),
+        f"  {'tokens':<9}  {abbr(tokens.input_tokens)} in · {abbr(tokens.completion)} out"
+        + (f" · {cache * 100:.0f}% cache hit" if cache is not None else ""),
+        f"  {'cost':<9}  {_cost_line(total)}",
+    ]
+    if total.unpriced_tokens:
+        lines.append(
+            f"  {'unpriced':<9}  {abbr(total.unpriced_tokens)} tok across "
+            f"{total.unpriced} conversation{'' if total.unpriced == 1 else 's'}"
+        )
+    kinds_line = _kinds_line(kinds)
+    if kinds_line is not None:
+        lines.append(f"  {'kinds':<9}  {kinds_line}")
+    lines.append("  hint: --by model, --by kind, --by conversation to see where it went")
+    return lines
+
+
+@dataclass
+class Folded:
+    """A grouped window: rows and the human label each key prints as."""
+
+    groups: dict[str, Total] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
+
+
+def _fold(records: list[targets.Conversation], by: str) -> Folded:
+    """Fold the window into one `Total` per row, biggest first.
+
+    Each row's money is the sum of its members' own ledgers: a bucket carries its
+    session's `accumulated_cost`, so a model's or a kind's spend is the sum of the
+    buckets behind it (`attributable`). Model rows are keyed by the `model_name`
+    the record carries, verbatim — including the SDK placeholder `default`, which
+    is missing data rather than a model, and is shown as recorded.
+    """
+    folded = Folded()
+    for item in records:
+        usage = item.usage
+        if by == "conversation":
+            parts = {item.id: (usage.tokens, dict(usage.cost_by_currency))} if usage else {}
+            if usage:
+                folded.labels[item.id] = item.title or item.id
+        else:
+            parts = attributable(usage, by, item.model)
+        for key, (tokens, money) in parts.items():
+            folded.groups[key] = folded.groups.get(key, Total()).part(tokens, money)
+    spent = {key: group for key, group in folded.groups.items() if group.tokens.total}
+    folded.groups = dict(sorted(spent.items(), key=lambda row: row[1].tokens.total, reverse=True))
+    return folded
+
+
+def _cost_cell(group: Total) -> ui.Cell:
+    """A row's money, or `-` when none of its buckets reported a price.
+
+    Never a zero: a free model and an unpublished price look the same on the
+    record, so a row that reported nothing says nothing.
+    """
+    return ui.cell(group.money() or "-", "")
+
+
+def _table(
+    by: str,
+    folded: Folded,
+    records: list[targets.Conversation],
+    wide: bool,
+) -> None:
+    width = ui.console.width
+    groups = folded.groups
+    if by == "conversation":
+        by_id = {item.id: item for item in records}
+        cols = [ui.Col("ID", width=8), ui.Col("TITLE")]
+        if wide or width >= 92:
+            cols.append(ui.Col("MODEL", width=24))
+        cols += [ui.Col("TOKENS", width=8), ui.Col("COST", width=14)]
+        if wide:
+            cols.append(ui.Col("UPDATED", width=16))
+        budget = ui.budget(cols)
+        rows = []
+        for key, group in groups.items():
+            item = by_id.get(key)
+            title = truncate(item.title if item else key, max(8, budget))
+            model = truncate((item.model if item else None) or "-", 24)
+            values: dict[str, ui.Cell] = {
+                "ID": (key[:8], ui.ID_STYLE),
+                "TITLE": title,
+                "MODEL": ui.cell(model, ui.ID_STYLE),
+                "TOKENS": (abbr(group.tokens.total), ""),
+                "COST": _cost_cell(group),
+                "UPDATED": (short_time(item.updated_at) if item else "-", ui.META_STYLE),
+            }
+            rows.append([values[col.header] for col in cols])
+        ui.table(cols, rows)
+        return
+
+    head = "MODEL" if by == "model" else "KIND"
+    cols = [ui.Col(head), ui.Col("CONV", width=5), ui.Col("TOKENS", width=9)]
+    if wide or width >= 100:
+        cols.append(ui.Col("CACHE", width=6))
+    cols.append(ui.Col("COST", width=14))
+    if wide:
+        cols.append(ui.Col("SHARE", width=6))
+    name_width = ui.budget(cols)
+    total_tokens = sum(group.tokens.total for group in groups.values()) or 1
+    rows = []
+    for key, group in groups.items():
+        cache = group.cache_hit_rate
+        values = {
+            head: truncate(folded.labels.get(key, key) or "-", name_width),
+            "CONV": (str(group.conversations), ui.META_STYLE),
+            "TOKENS": (abbr(group.tokens.total), ""),
+            "CACHE": (f"{cache * 100:.0f}%" if cache is not None else "-", ui.META_STYLE),
+            "COST": _cost_cell(group),
+            "SHARE": (f"{group.tokens.total / total_tokens * 100:.0f}%", ui.META_STYLE),
+        }
+        rows.append([values[col.header] for col in cols])
+    ui.table(cols, rows)
+
+
+def _window_hint(shown: int, total: int | None, limit: int) -> None:
+    """The same two branches `conv list` prints when the window is cut short."""
+    if total is not None and total > shown:
+        ui.console.print()
+        ui.hint(f"showing {shown} of {total} total — raise --limit to {total} to reach them")
+    elif total is None and shown >= limit:
+        ui.console.print()
+        ui.hint(f"showing {shown} — more may match; raise --limit to scan further")
+
+
+@main.command("usage")
+@click.option("--host", "host_arg", help="Host name or URL.")
+@click.option("--since", help="Only conversations active since this time (7d, 12h, ISO date).")
+@click.option("--until", help="Only conversations active before this time.")
+@click.option(
+    "--by",
+    "group_by",
+    type=click.Choice(["model", "kind", "conversation"]),
+    help="Show rows per model, per kind of LLM, or per conversation.",
+)
+@click.option(
+    "--limit",
+    default=100,
+    show_default=True,
+    type=click.IntRange(min=1),
+    help="Conversations to scan (one page is 100; raise it to reach older ones).",
+)
+@click.option("--archived", is_flag=True, help="Only archived conversations.")
+@click.option("--active", is_flag=True, help="Only active (non-archived) conversations.")
+@click.option("--wide", is_flag=True, help="Show every column regardless of terminal width.")
+@click.pass_context
+@handles_errors
+def usage(
+    ctx: click.Context,
+    host_arg: str | None,
+    since: str | None,
+    until: str | None,
+    group_by: str | None,
+    limit: int,
+    archived: bool,
+    active: bool,
+    wide: bool,
+) -> None:
+    """Spend and tokens across this host's conversations.
+
+    The totals cover every conversation the window reaches — archived ones
+    included unless a flag says otherwise — and every figure is what the record
+    itself reports: no price is invented, and a cached read is not counted twice.
+    A `--by model` row's money is the sum of that model's own buckets, so it is
+    exact. A row named `default` is the SDK's placeholder for a session that never
+    recorded a model — missing data, not a model called that and not a mix. For
+    one conversation, `oh conv usage <id>`.
+    """
+    as_json = ctx.obj["json"]
+    partition = archived_partition(archived, active)
+    # Sub-conversations are their own spend, so a total includes them: on cloud
+    # the search hides them unless asked, while `/count` counts them (measured:
+    # 8 counted, 7 returned by default), and a total that silently dropped one
+    # would be wrong by that conversation's usage.
+    filters = conversation_filters(since=since, until=until, archived=partition, with_children=True)
+    if filters.since and filters.until and filters.until <= filters.since:
+        raise UsageError("--until must be after --since")
+    resolved = load_resolved(host_arg)
+    with targets.target_for(resolved.host) as target:
+        records = target.find(filters, limit=limit)
+        total = target.count(filters)
+        if filters.active_fields() - target.SERVER_FILTERS:
+            # The plane counted before the client-side filters ran, so the number
+            # would overstate what this window can reach.
+            total = None
+        window = Total()
+        for item in records:
+            window = window.record(item.usage)
+        folded = _fold(records, group_by) if group_by else Folded()
+        kinds = _fold(records, "kind").groups if not group_by else {}
+        truncated = total is not None and total > len(records)
+
+    if as_json:
+        payload: dict = {
+            "kind": resolved.host.kind,
+            "host": resolved.host.name,
+            "window": {
+                "since": filters.since.isoformat() if filters.since else None,
+                "until": filters.until.isoformat() if filters.until else None,
+            },
+            "limit": limit,
+            "scanned": len(records),
+            "total": total,
+            "truncated": truncated,
+            "usage": window.as_dict() if window.conversations else None,
+            "unpriced": {
+                "conversations": window.unpriced,
+                "tokens": window.unpriced_tokens,
+            },
+            "without_usage": window.without_usage,
+        }
+        if group_by:
+            payload["by"] = group_by
+            payload["groups"] = [
+                {
+                    "key": key,
+                    "label": folded.labels.get(key, key) or "-",
+                    "conversations": group.conversations,
+                    "tokens": tokens_json(group.tokens),
+                    "cache_hit_rate": group.cache_hit_rate,
+                    # This row's own money: the sum of its buckets' ledgers, so it
+                    # is exact. `null` means none of them reported a price.
+                    **cost_json(group.cost_by_currency),
+                }
+                for key, group in folded.groups.items()
+            ]
+        click.echo(jsonlib.dumps(payload, indent=2))
+        return
+
+    if not window.conversations and not window.without_usage:
+        ui.warn("no conversations in this window")
+        return
+    if not group_by:
+        for line in _summary_lines(target, window, kinds, partition):
+            ui.console.print(line)
+        if window.without_usage:
+            ui.hint(
+                f"{window.without_usage} conversation"
+                f"{'' if window.without_usage == 1 else 's'} carried no usage at all"
+            )
+    else:
+        _table(group_by, folded, records, wide)
+        if group_by == "kind" and not any(item.usage and item.usage.buckets for item in records):
+            ui.hint(breakdown_unavailable(resolved.host.kind))
+    _window_hint(len(records), total, limit)
+    if _shows_money(window, folded):
+        ui.console.print()
+        ui.hint(MONEY_DISCLAIMER)
+
+
+def _shows_money(window: Total, folded: Folded) -> bool:
+    """Whether any amount reached the screen, so the money caveat has a subject.
+
+    A wholly unpriced window or record prints no figure at all, and a disclaimer
+    under nothing is noise. The window's own money covers the summary; a grouped
+    view prints its rows, so each row's money counts too.
+    """
+    if window.priced:
+        return True
+    return any(group.money() is not None for group in folded.groups.values())
