@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json as jsonlib
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import click
 from rich.text import Text
 
 from .. import render, subagents, targets, ui
+from ..days import dated_series, day_series
 from ..errors import InvalidArgument, TargetError
 from ..usage import (
     MONEY_DISCLAIMER,
@@ -1139,6 +1141,55 @@ def _usage_breakdown(usage: Usage, by: str) -> list[tuple[str, str, Tokens, dict
     return rows
 
 
+def _print_days(series, top: int | None, record_total: int) -> list[str]:
+    """The day table: one row per local day, plus the pre-history baseline.
+
+    Shares are of the snapshots' own total, so the days and the baseline row add
+    up to 100% — how a reader checks the series against itself. That total is not
+    always the record's: a running conversation's record can lag its last
+    snapshot, and a bucket that never reached a snapshot is missing from both, so
+    when they differ the gap is stated instead of hidden. A day with no activity
+    has no row: the calendar is never zero-filled. Returns the notes the caller
+    prints under the table.
+    """
+    rows = [(day.date, day.ledger, day.cost_by_currency) for day in series.days]
+    if series.baseline.spent or series.baseline_cost:
+        rows.append(("before first snapshot", series.baseline_ledger, series.baseline_cost))
+    total_rows = len(rows)
+    if top is not None:
+        rows = rows[:top]
+    whole = series.total or 1
+    label_width = max(len(label) for label, _, _ in rows)
+    head = Text()
+    head.append("  by day".ljust(label_width + 2), style="dim")
+    head.append(f"{'tokens':>9}   {'share':>5}   {'cost':>14}", style="dim")
+    ui.console.print(head)
+    for label, tokens, money in rows:
+        line = Text()
+        line.append(f"  {label:<{label_width}}")
+        line.append(f"{abbr(tokens.total):>9}")
+        line.append(f"   {tokens.total / whole * 100:>4.1f}%", style="dim")
+        line.append(f"   {(money_text(money) or '-'):>14}")
+        ui.console.print(line)
+    notes = []
+    if top is not None and total_rows > len(rows):
+        notes.append(f"showing {len(rows)} of {total_rows} rows — raise --top")
+    if series.truncated:
+        notes.append("the snapshot history was cut short; older spend is in the baseline row")
+    if any(day.dated for day in series.days):
+        notes.append(
+            "the whole conversation is placed on its updated_at day: the events carry "
+            "no stats snapshots to split it by"
+        )
+    if series.total != record_total:
+        gap = record_total - series.total
+        notes.append(
+            f"the snapshots cover {abbr(series.total)} tok; the record reports "
+            f"{abbr(record_total)} ({abbr(abs(gap))} {'more' if gap > 0 else 'less'})"
+        )
+    return notes
+
+
 def _budget(usage: Usage) -> tuple[str | None, str | None, float | None]:
     """`(cost-line suffix, phrase for the meter, ratio of the cap spent)`.
 
@@ -1196,10 +1247,10 @@ def _context_line(usage: Usage) -> str | None:
 @click.option(
     "--by",
     "group_by",
-    type=click.Choice(["bucket", "model", "kind"]),
+    type=click.Choice(["bucket", "model", "kind", "day"]),
     default="bucket",
     show_default=True,
-    help="Split the tokens by usage bucket, model, or kind of LLM.",
+    help="Split the tokens by usage bucket, model, kind of LLM, or local calendar day.",
 )
 @click.option(
     "--sort",
@@ -1235,8 +1286,17 @@ def conv_usage(
     """
     as_json = ctx.obj["json"]
     resolved = load_resolved(host_arg)
+    series = None
     with targets.target_for(resolved.host) as target:
         item = target.resolve_conversation(conversation)
+        if group_by == "day" and item.usage:
+            events, _read, cut = target.stats_events(item.id)
+            series = replace(day_series(events), truncated=cut)
+            if not series.days:
+                # Nothing to difference (no snapshot, or only one): the whole
+                # conversation lands on the day it was last active, marked as an
+                # attribution rather than a split.
+                series = dated_series(item.usage, item.updated_at or item.created_at)
     usage = item.usage
 
     if as_json:
@@ -1254,7 +1314,33 @@ def conv_usage(
                 )
                 for name in sorted({model_label(model) for model in usage.bucket_models.values()})
             }
-        if _by_was_given(ctx):
+        if series is not None:
+            payload["by"] = "day"
+            payload["days"] = [
+                {
+                    "date": day.date,
+                    "dated": day.dated,
+                    "tokens": {**tokens_json(day.tokens), "total": day.total},
+                    "cache_hit_rate": day.cache_hit_rate,
+                    **cost_json(day.cost_by_currency),
+                }
+                for day in series.days
+            ]
+            # The first snapshot's cumulative: spend from before the retained
+            # history, so the days plus this add up to the record's total.
+            payload["baseline"] = (
+                {
+                    "tokens": {
+                        **tokens_json(series.baseline),
+                        "total": series.baseline_ledger.total,
+                    },
+                    "cache_hit_rate": hit_rate(series.baseline_ledger),
+                    **cost_json(series.baseline_cost),
+                }
+                if series.baseline.spent or series.baseline_cost
+                else None
+            )
+        elif _by_was_given(ctx):
             # The same rows the human view prints, in the shape `oh usage --json`
             # uses for its groups (`conversations` is window-scoped, so it has no
             # meaning here). Only when `--by` was typed: it has a default, and
@@ -1343,6 +1429,19 @@ def conv_usage(
             bar.append(f"  ${spent:.4f} / ${usage.max_budget:.4f}   {phrase}")
             ui.console.print(bar)
 
+    if group_by == "day":
+        ui.console.print()
+        if series is None or (not series.days and not series.baseline.spent):
+            ui.console.print(
+                "[dim]  by day unavailable (no usage snapshots and no date to place it on)[/]"
+            )
+            return
+        ui.notes(_print_days(series, top, usage.tokens.total))
+        if usage.money() is not None:
+            ui.console.print()
+            ui.hint(MONEY_DISCLAIMER)
+        return
+
     rows = _usage_breakdown(usage, group_by)
     ui.console.print()
     if not rows:
@@ -1379,7 +1478,7 @@ def conv_usage(
         line.append(f"   {(money_text(row_money) or '-'):>14}")
         ui.console.print(line)
     if top is not None and total_rows > len(rows):
-        ui.hint(f"showing {len(rows)} of {total_rows} rows — raise --top")
+        ui.notes([f"showing {len(rows)} of {total_rows} rows — raise --top"])
     if usage.money() is not None:
         ui.console.print()
         ui.hint(MONEY_DISCLAIMER)

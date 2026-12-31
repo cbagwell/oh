@@ -682,10 +682,11 @@ class _LogTarget:
     SERVER_FILTERS = frozenset()
     COUNTS_SUB_CONVERSATIONS = True
 
-    def __init__(self, record: dict, *, record_unreadable: bool = False):
+    def __init__(self, record: dict, *, record_unreadable: bool = False, stats=None):
         self.host = SimpleNamespace(name="fake", kind="local")
         self.record = record
         self.record_unreadable = record_unreadable
+        self.stats = stats or []
         self.calls: list[str] = []
 
     def __enter__(self):
@@ -713,6 +714,8 @@ class _LogTarget:
             id=self.record["id"],
             title="Refactor",
             status=self.record.get("execution_status"),
+            updated_at=self.record.get("updated_at"),
+            created_at=self.record.get("created_at"),
             raw=self.record,
         )
 
@@ -723,6 +726,10 @@ class _LogTarget:
     def events_page(self, *args, **kwargs):
         self.calls.append("events_page")
         return [_log_event(1)], None
+
+    def stats_events(self, conversation_id, max_events=None):
+        self.calls.append("stats_events")
+        return list(self.stats), len(self.stats), False
 
     def find(self, *args, **kwargs):
         raise AssertionError("conv logs must not search")
@@ -1809,3 +1816,122 @@ def test_conv_usage_says_nothing_about_estimates_when_unpriced(monkeypatch):
     assert result.exit_code == 0, result.output
     assert "$" not in result.output
     assert "estimated from model pricing" not in result.output
+
+
+# -- conv usage --by day -----------------------------------------------------
+
+
+def _stats_event(when: str, prompt: int, completion: int = 0, cost: float | None = None) -> dict:
+    bucket = {"accumulated_token_usage": {"prompt_tokens": prompt, "completion_tokens": completion}}
+    if cost is not None:
+        bucket["accumulated_cost"] = cost
+        bucket["cost_by_currency"] = {"USD": cost}
+    return {
+        "kind": "ConversationStateUpdateEvent",
+        "key": "stats",
+        "timestamp": when,
+        "value": {"usage_to_metrics": {"default": bucket}},
+    }
+
+
+def _local_day(when: str) -> str:
+    """The local calendar day a UTC timestamp lands on — the day a row is named for.
+
+    The series is local wall-clock, so a test cannot hardcode a date: CI runs in
+    UTC and a developer's machine does not.
+    """
+    return datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone().date().isoformat()
+
+
+def test_conv_usage_by_day_splits_a_conversation_across_days(monkeypatch):
+    record = _local(("default", _bucket("m", 31_000_000, 1_010_000, cost=0.048)))
+    stats = [
+        _stats_event("2026-11-11T02:00:00+00:00", 1_000, 100, 0.010),
+        _stats_event("2026-11-11T03:00:00+00:00", 30_000_000, 1_000_000, 0.045),
+        _stats_event("2026-11-12T02:00:00+00:00", 31_000_000, 1_010_000, 0.048),
+    ]
+    target = _wire_usage(monkeypatch, record)
+    target.stats = stats
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    body = result.output.split("by day")[1]
+    # Two local days, the baseline row, and shares that add up with it.
+    assert "before first snapshot" in body
+    assert _local_day("2026-11-11T03:00:00+00:00") in body
+    assert _local_day("2026-11-12T02:00:00+00:00") in body
+    assert "$0.0480 USD" in result.output  # the conversation total still leads
+
+
+def test_conv_usage_by_day_json_carries_the_series_and_the_baseline(monkeypatch):
+    record = _local(("default", _bucket("m", 31_000_000, 1_010_000, cost=0.048)))
+    stats = [
+        _stats_event("2026-11-11T02:00:00+00:00", 1_000, 100, 0.010),
+        _stats_event("2026-11-11T03:00:00+00:00", 30_000_000, 1_000_000, 0.045),
+        _stats_event("2026-11-12T02:00:00+00:00", 31_000_000, 1_010_000, 0.048),
+    ]
+    target = _wire_usage(monkeypatch, record)
+    target.stats = stats
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "day", "--json"])
+
+    payload = json.loads(result.output)
+    assert payload["by"] == "day"
+    assert payload["baseline"]["tokens"]["total"] == 1_100
+    days = {row["date"]: row for row in payload["days"]}
+    assert set(days) == {
+        _local_day("2026-11-11T03:00:00+00:00"),
+        _local_day("2026-11-12T02:00:00+00:00"),
+    }
+    # Days plus baseline reconcile with the record's own total.
+    total = sum(row["tokens"]["total"] for row in payload["days"])
+    assert total + payload["baseline"]["tokens"]["total"] == payload["usage"]["tokens"]["total"]
+    # `models` keeps its old shape alongside the new members.
+    assert payload["models"] == {"m": 32_010_000}
+
+
+def test_conv_usage_by_day_dates_a_cloud_record_with_no_snapshots(monkeypatch):
+    record = _cloud(cost=1.0, prompt=1_000)
+    record["updated_at"] = "2026-12-24T23:17:58Z"
+    _wire_usage(monkeypatch, record, kind="cloud")
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    assert _local_day("2026-12-24T23:17:58Z") in result.output
+    assert "updated_at day" in result.output
+    # It is one whole-conversation row, not a measured split.
+    assert "$1.0000 USD" in result.output
+
+
+def test_conv_usage_by_day_splits_a_cloud_record_from_its_events(monkeypatch):
+    """Cloud records are flat, but their events still carry per-bucket snapshots."""
+    record = _cloud(cost=0.048, prompt=31_000_000, completion=1_010_000)
+    record["updated_at"] = "2026-11-12T02:04:08Z"
+    target = _wire_usage(monkeypatch, record, kind="cloud")
+    target.stats = [
+        _stats_event("2026-11-11T02:00:00+00:00", 1_000, 100, 0.010),
+        _stats_event("2026-11-11T03:00:00+00:00", 30_000_000, 1_000_000, 0.045),
+        _stats_event("2026-11-12T02:00:00+00:00", 31_000_000, 1_010_000, 0.048),
+    ]
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "day", "--json"])
+
+    payload = json.loads(result.output)
+    days = {row["date"]: row for row in payload["days"]}
+    assert set(days) == {
+        _local_day("2026-11-11T03:00:00+00:00"),
+        _local_day("2026-11-12T02:00:00+00:00"),
+    }
+    assert all(row["dated"] is False for row in days.values())
+
+
+def test_conv_usage_by_day_on_a_record_with_no_snapshots(monkeypatch):
+    record = _local(("default", _bucket("m", 1_000, 100, cost=0.25)))
+    _wire_usage(monkeypatch, record)
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    assert "by day unavailable" in result.output
