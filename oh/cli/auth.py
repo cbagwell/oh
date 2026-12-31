@@ -264,7 +264,7 @@ def auth_login(
 @click.option(
     "--api-key",
     help="Install a manually created key instead of the device flow "
-    "(in your shell history and ps; prefer --api-key-stdin).",
+    "(prefer --api-key-stdin: this one lands in shell history and ps).",
 )
 @click.option(
     "--api-key-stdin",

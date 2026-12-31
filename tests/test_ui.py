@@ -1,3 +1,4 @@
+import os
 from io import StringIO
 
 from rich.console import Console
@@ -39,6 +40,52 @@ def test_budget_has_a_floor(monkeypatch):
 def test_term_width_honours_columns_env(monkeypatch):
     monkeypatch.setenv("COLUMNS", "97")
     assert ui.term_width() == 97
+
+
+class _Tty:
+    """The least a stream needs to be measured as a terminal."""
+
+    def __init__(self, columns: int) -> None:
+        self.columns = columns
+
+    def isatty(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return 1
+
+
+def test_terminal_width_measures_the_attached_terminal(monkeypatch):
+    monkeypatch.setattr(ui.os, "get_terminal_size", lambda fd: os.terminal_size((123, 40)))
+    assert ui.terminal_width(_Tty(123)) == 123
+
+
+def test_force_terminal_draws_for_the_terminal_behind_a_pipe(monkeypatch, capsys):
+    monkeypatch.setattr(ui, "console", ui.console)
+    monkeypatch.setattr(ui, "err_console", ui.err_console)
+    monkeypatch.setattr(ui, "FORCED_TERMINAL", False)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(ui, "terminal_width", lambda: 99)
+
+    ui.force_terminal()
+    ui.table([ui.Col("STATUS", width=8)], [[("running", "green")]])
+
+    assert ui.console.width == 99
+    assert ui.console.is_terminal
+    assert ui.FORCED_TERMINAL is True
+    assert "\x1b[32mrunning" in capsys.readouterr().out
+
+
+def test_force_terminal_without_a_terminal_keeps_the_columns_width(monkeypatch):
+    monkeypatch.setattr(ui, "console", ui.console)
+    monkeypatch.setattr(ui, "err_console", ui.err_console)
+    monkeypatch.setattr(ui, "FORCED_TERMINAL", False)
+    monkeypatch.setattr(ui, "terminal_width", lambda: None)
+    monkeypatch.setenv("COLUMNS", "64")
+
+    ui.force_terminal()
+
+    assert ui.console.width == 64
 
 
 def _forced(monkeypatch) -> StringIO:

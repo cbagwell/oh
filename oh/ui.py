@@ -84,22 +84,59 @@ def term_width() -> int:
     return shutil.get_terminal_size((80, 24)).columns
 
 
-def make_console(stderr: bool = False) -> Console:
-    force = os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE")
+def terminal_width(stream=None) -> int | None:
+    """Columns of the terminal this process is attached to, or None.
+
+    `stdout` may be a pipe (a pager, a file), so ask the terminal itself:
+    `stderr` first, which `oh … | less` leaves attached, then `/dev/tty`.
+    """
+    stream = stream if stream is not None else sys.stderr
+    try:
+        if stream.isatty():
+            return os.get_terminal_size(stream.fileno()).columns
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/dev/tty", "rb") as tty:
+            return os.get_terminal_size(tty.fileno()).columns
+    except OSError:
+        return None
+
+
+def make_console(stderr: bool = False, *, width: int | None = None, force: bool = False) -> Console:
+    env_force = os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE")
     no_color = os.environ.get("NO_COLOR") is not None
     return Console(
         theme=THEME,
         highlight=False,
         soft_wrap=False,
-        width=term_width(),
+        width=width if width is not None else term_width(),
         stderr=stderr,
-        force_terminal=True if force and not no_color else None,
+        # An explicit `-T` outranks NO_COLOR: no_colour still means
+        # no colour, but the view is drawn for a terminal (width, footer) anyway.
+        force_terminal=True if force or (env_force and not no_color) else None,
         no_color=no_color,
     )
 
 
 console = make_console()
 err_console = make_console(stderr=True)
+#: Set by `force_terminal()`: stdout is drawn for a terminal even though it is a pipe.
+FORCED_TERMINAL = False
+
+
+def force_terminal() -> None:
+    """Draw as if stdout were a terminal (`-T`/`--tty`).
+
+    `oh conv logs … | less -R` pipes stdout, so rich would drop colour and
+    `term_width()` would assume 200 columns — a view drawn for a terminal nobody
+    is looking at. Measure the terminal the pager draws on instead.
+    """
+    global console, err_console, FORCED_TERMINAL
+    width = terminal_width() or term_width()
+    console = make_console(width=width, force=True)
+    err_console = make_console(stderr=True, width=width, force=True)
+    FORCED_TERMINAL = True
 
 
 def escape(text: object) -> str:

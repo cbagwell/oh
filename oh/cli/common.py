@@ -28,9 +28,10 @@ def kind_label(kind: str) -> str:
 def guard_secret(force: bool = False) -> None:
     """Refuse to print a credential onto a terminal unless `force`.
 
-    Pipes and redirects are unaffected, so scripts keep working.
+    Pipes and redirects are unaffected, so scripts keep working. `-T`
+    counts as a terminal: a pager shows the secret on the same screen.
     """
-    if sys.stdout.isatty() and not force:
+    if (sys.stdout.isatty() or ui.FORCED_TERMINAL) and not force:
         raise UsageError("refusing to print a credential to a terminal; pass --force")
 
 
@@ -178,8 +179,24 @@ def _host_option() -> click.Option:
     )
 
 
+def _force_terminal_callback(_ctx: click.Context, _param: click.Parameter, value: bool) -> None:
+    if value:
+        ui.force_terminal()
+
+
+def _force_terminal_option() -> click.Option:
+    return click.Option(
+        ["-T", "--tty", "force_terminal"],
+        is_flag=True,
+        expose_value=False,
+        callback=_force_terminal_callback,
+        help="Draw as if stdout were a terminal (colour, real width) when it is a "
+        "pipe, e.g. `oh conv logs ID -T | less -R`.",
+    )
+
+
 def add_global_flags(group: click.Group) -> None:
-    """Attach `--json`, `--debug` and `--host` to every command, groups included.
+    """Attach `--json`, `--debug`, `--host` and `-T`/`--tty` to every command.
 
     `--host` is only attached where a command has no `--host` of its own, so
     `oh --host acme conv list`, `oh conv --host acme list` and
@@ -194,6 +211,8 @@ def add_global_flags(group: click.Group) -> None:
             command.params.append(_debug_option())
         if "--host" not in opts:
             command.params.append(_host_option())
+        if "--tty" not in opts:
+            command.params.append(_force_terminal_option())
         if isinstance(command, click.Group):
             add_global_flags(command)
 
@@ -207,6 +226,16 @@ def add_global_flags(group: click.Group) -> None:
     expose_value=False,
     callback=_debug_callback,
     help="Log each request (plane and URL, never credentials).",
+)
+@click.option(
+    "-T",
+    "--tty",
+    "force_terminal",
+    is_flag=True,
+    expose_value=False,
+    callback=_force_terminal_callback,
+    help="Draw as if stdout were a terminal (colour, real width) when it is a "
+    "pipe, e.g. `oh conv logs ID -T | less -R`.",
 )
 @click.version_option(package_name="openhands-oh", prog_name="oh")
 @click.pass_context
