@@ -214,6 +214,21 @@ def hint(message: str) -> None:
     console.print(f"[warn]{message}[/]")
 
 
+def notes(messages: Iterable[str | None]) -> None:
+    """Follow-up notes under a table, as one block after a single blank line.
+
+    A note that abuts the table reads as another row, so the blank line is what
+    says it is commentary — the rule the money caveat already follows. One blank
+    line covers the whole block, and a call with nothing to say prints nothing.
+    """
+    lines = [message for message in messages if message]
+    if not lines:
+        return
+    console.print()
+    for message in lines:
+        hint(message)
+
+
 def highlight(text: str, needle: str, *, base: str = "", match: str = "bold yellow") -> Text:
     """`text` with every case-insensitive occurrence of `needle` picked out.
 

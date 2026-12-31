@@ -5541,6 +5541,81 @@ def _usage_target(monkeypatch, records, *, total=None, kind="local"):
     return seen
 
 
+def _assert_notes_start_after_a_blank_line(output: str, notes: list[str]) -> None:
+    """The notes under a table are one block, and a blank line separates it.
+
+    A note that abuts the table reads as one more row, which is the bug this
+    guards; the block itself is contiguous, so one blank line covers it.
+    """
+    lines = output.splitlines()
+    starts = [next(i for i, line in enumerate(lines) if note in line) for note in notes]
+    first = min(starts)
+    assert first > 0 and not lines[first - 1].strip(), f"a note abuts the table:\n{output}"
+    assert starts == list(range(first, first + len(starts))), output
+
+
+def test_conv_usage_by_day_note_is_under_a_blank_line(monkeypatch):
+    """The whole-conversation note sits below the day rows, not beside them."""
+    record = _usage_record("b" * 32, prompt=500, updated_at="2026-12-24T23:17:58Z")
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_conversation(self, value):
+            return record
+
+        def stats_events(self, conversation_id, max_events=None):
+            return [], 0, False
+
+    _fake_target(monkeypatch, FakeTarget(), kind="local")
+
+    result = CliRunner().invoke(main, ["conv", "usage", "b" * 32, "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    _assert_notes_start_after_a_blank_line(
+        result.output, ["the whole conversation is placed on its updated_at day"]
+    )
+
+
+def test_conv_usage_top_note_is_under_a_blank_line(monkeypatch):
+    record = _usage_record(
+        "c" * 32,
+        buckets={
+            "default": _usage_bucket("m", 1_000, 100),
+            "condenser": _usage_bucket("m", 20_000, 0),
+        },
+    )
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def resolve_conversation(self, value):
+            return record
+
+    _fake_target(monkeypatch, FakeTarget(), kind="local")
+
+    result = CliRunner().invoke(main, ["conv", "usage", "c" * 32, "--by", "bucket", "--top", "1"])
+
+    assert result.exit_code == 0, result.output
+    _assert_notes_start_after_a_blank_line(result.output, ["raise --top"])
+
+
+def test_conv_usage_help_names_the_day_rows_as_local():
+    result = CliRunner().invoke(main, ["conv", "usage", "--help"])
+    flat = " ".join(result.output.split())
+
+    assert result.exit_code == 0, result.output
+    assert "local calendar day" in flat
+
+
 def test_usage_json_reports_tokens_money_and_what_is_unpriced(monkeypatch):
     records = [
         _usage_record("a" * 32, prompt=1000, completion=100, cost=0.5),
