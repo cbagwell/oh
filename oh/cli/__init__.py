@@ -1,6 +1,6 @@
 """Command line interface for `oh`."""
 
-from . import auth, conv, dev, resources, sandbox, status, workspace  # noqa: F401
+from . import auth, conv, dev, resources, sandbox, status, usage, workspace  # noqa: F401
 from .common import UsageError, add_global_flags, main
 from .conv import validate_start_flags  # noqa: F401  (re-exported for tests)
 

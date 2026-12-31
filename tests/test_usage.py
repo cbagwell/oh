@@ -1147,7 +1147,7 @@ def test_conv_usage_json_shape(monkeypatch):
     # The same `usage` object every other surface emits.
     assert payload["usage"]["cost"] == {"amount": 1.85, "currency": "USD"}
     assert payload["usage"]["tokens"]["total"] == 1_181_000
-    assert payload["models"] == {"claude-sonnet-4-5": 1_069_000, "unattributed": 112_000}
+    assert payload["models"] == {"claude-sonnet-4-5": 1_069_000, "default": 112_000}
 
 
 def test_conv_usage_json_is_null_when_the_record_has_none(monkeypatch):
@@ -1302,38 +1302,39 @@ def test_a_long_bucket_key_keeps_its_annotation(monkeypatch):
         assert len(line) <= 80, line
 
 
-def test_by_bucket_labels_the_sdk_default_bucket_as_the_agent(monkeypatch):
-    """5a: `default` is the LLM's own usage id, i.e. the agent itself."""
+def test_by_bucket_shows_an_installs_own_usage_id(monkeypatch):
+    """A bare bucket key is whatever the install set as `usage_id`: print it."""
     _wire_usage(monkeypatch, _with_buckets())
 
     result = CliRunner().invoke(main, ["conv", "usage", CID[:8]])
 
     assert result.exit_code == 0, result.output
-    assert "default" in result.output and "(agent)" in result.output
-    # A bucket whose label adds nothing carries no parenthetical.
+    assert "default" in result.output
+    # Nothing claims to know what a bare key means, so no parenthetical appears.
+    assert "(agent)" not in result.output
     assert "condenser          (condenser)" not in result.output
 
 
-def test_by_model_names_the_mixed_rollup_sentinel(monkeypatch):
-    """5a: `default` there is a sentinel, not a model — say so, and never twice."""
+def test_by_model_shows_the_recorded_name(monkeypatch):
+    """5a: a bucket with no recorded model prints the placeholder as recorded."""
     _wire_usage(monkeypatch, _with_buckets())
 
     result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "model"])
 
     assert result.exit_code == 0, result.output
     body = result.output.split("by model")[1]
-    assert "unattributed" in body
-    # `default` as a bare word would collide with the bucket of the same name.
-    assert "default " not in body.replace("unattributed", "")
+    # The record says `default`, so that is what the row says: renaming it would
+    # invent a model category the record does not have.
+    assert "default" in body
 
 
-def test_json_models_key_uses_the_unattributed_name(monkeypatch):
+def test_json_models_key_uses_the_recorded_name(monkeypatch):
     _wire_usage(monkeypatch, _with_buckets())
 
     result = CliRunner().invoke(main, ["--json", "conv", "usage", CID[:8]])
 
     payload = json.loads(result.output)
-    assert payload["models"] == {"claude-sonnet-4-5": 1_069_000, "unattributed": 112_000}
+    assert payload["models"] == {"claude-sonnet-4-5": 1_069_000, "default": 112_000}
 
 
 # -- pinning the last-turn rule ----------------------------------------------
@@ -1416,19 +1417,28 @@ def test_a_turnless_default_does_not_shadow_an_agent_that_has_one():
     assert found.per_turn_token == 111  # the agent's, not the hidden 0 and not 222
 
 
-def test_default_wins_when_both_agent_buckets_record_a_turn():
-    """Deliberate: `default` and `agent` name the same LLM, so the order is fixed.
+def test_the_conversations_own_bucket_wins_over_a_shaped_session():
+    """The own bucket is chosen by shape, not by a name an install may not use.
 
-    The SDK's `usage_id` is `default`; the agent server labels the agent's own LLM
-    `agent`. Both are the conversation's LLM, so either figure is right — picking
-    `default` first keeps the choice stable rather than dict-ordered.
+    `task:` is a delegated sub-agent, so its turn is not the parent's; whatever
+    the install calls its own LLM (`my-agent` here, not `default`) is.
     """
-    record = _turn_record(("agent", 1_020, 111), ("default", 1_010, 222))
+    record = _turn_record(("task:task_00000001", 9_090, 222), ("my-agent", 1_010, 333))
 
     found = usage.usage_of(record)
 
     assert found is not None
-    assert found.per_turn_token == 222  # `default` before `agent`, not first-in-dict
+    assert found.per_turn_token == 333
+
+
+def test_the_first_own_bucket_with_a_turn_wins():
+    """Two unshaped buckets: the first that records a turn, so the pick is stable."""
+    record = _turn_record(("my-agent", 1_010, 0), ("second-agent", 1_020, 444))
+
+    found = usage.usage_of(record)
+
+    assert found is not None
+    assert found.per_turn_token == 444
 
 
 def test_a_zero_turn_drops_the_clause_instead_of_borrowing_a_subagents():
@@ -1650,3 +1660,152 @@ def test_parse_timestamp_is_untouched_by_this_change():
     assert parse_timestamp("2026-12-24T09:12:00") == datetime(
         2026, 12, 24, 9, 12, tzinfo=timezone.utc
     )
+
+
+# -- the window total `oh usage` builds --------------------------------------
+
+
+def test_total_sums_records_and_counts_what_it_could_not_price():
+    priced = usage.usage_of(_cloud(cost=0.5, prompt=1_000, completion=100))
+    unpriced = usage.usage_of(_cloud(prompt=400, completion=40))
+
+    total = usage.Total().record(priced).record(unpriced)
+
+    assert total.conversations == 2
+    assert total.tokens.total == 1_540
+    assert total.priced == 1
+    assert total.unpriced == 1
+    assert total.unpriced_tokens == 440
+    assert total.cost == 0.5
+    assert total.money() == "$0.5000 USD"
+
+
+def test_total_never_adds_unlike_currencies():
+    dollars = usage.usage_of(_cloud(split={"USD": 1.0}, prompt=10))
+    euros = usage.usage_of(_cloud(split={"EUR": 2.0}, prompt=20))
+
+    total = usage.Total().record(dollars).record(euros)
+
+    assert total.cost is None
+    assert total.money() == "EUR 2.0000 + USD 1.0000"
+    assert usage.cost_json(total.cost_by_currency)["cost"] is None
+
+
+def test_total_counts_a_record_with_no_usage_separately():
+    total = usage.Total().record(usage.usage_of(_cloud(prompt=5))).record(None)
+
+    assert total.conversations == 1
+    assert total.without_usage == 1
+    # An unreadable record is not a zeroed one: it must not land in the unpriced
+    # count, which would claim it spent tokens nobody could price.
+    assert total.unpriced == 1
+    assert usage.Total().record(None).unpriced == 0
+
+
+def test_split_groups_buckets_by_model_and_kind():
+    found = usage.usage_of(_with_buckets())
+
+    by_model = usage.split(found, "model")
+    by_kind = usage.split(found, "kind")
+
+    assert set(by_model) == {"claude-sonnet-4-5", "default"}
+    assert by_model["claude-sonnet-4-5"][0].total == 1_040_000 + 29_000
+    assert by_model["default"][0].total == 112_000
+    assert set(by_kind) == {"default", "sub-agent", "condenser"}
+    assert by_kind["default"][1] == {"USD": 1.5}
+
+
+def test_split_falls_back_to_the_conversation_model_without_buckets():
+    found = usage.usage_of(_cloud(prompt=700, completion=70))
+
+    by_model = usage.split(found, "model", "openhands/deepseek-v4.1-flash")
+    by_kind = usage.split(found, "kind")
+
+    assert by_model["openhands/deepseek-v4.1-flash"][0].total == 770
+    # One flat snapshot names no kind, so the row is everything, not a guess.
+    assert set(by_kind) == {"all"}
+    assert by_kind["all"][0].total == 770
+
+
+def test_split_keeps_each_models_own_money():
+    """A bucket's ledger is that session's spend, so a model's total is their sum."""
+    found = usage.usage_of(_with_buckets())
+
+    by_model = usage.split(found, "model")
+
+    assert by_model["claude-sonnet-4-5"][1] == {"USD": 1.55}
+    assert by_model["default"][1] == {"USD": 0.3}
+    # The parts add up to the record's own total, so nothing is dropped or doubled.
+    assert found.cost_by_currency == {"USD": 1.85}
+    assert sum(money["USD"] for _tokens, money in by_model.values()) == 1.85
+
+
+def test_conv_usage_shows_each_rows_own_money(monkeypatch):
+    """A bucket's ledger is its own, so a row's cost is that bucket's spend."""
+    _wire_usage(monkeypatch, _with_buckets())
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "bucket"])
+
+    assert result.exit_code == 0, result.output
+    body = result.output.split("by bucket")[1]
+    assert "$1.5000 USD" in body  # the agent's own bucket
+    assert "$0.3000 USD" in body  # the delegated bucket
+    assert "$0.0500 USD" in body  # the condenser
+
+
+def test_conv_usage_drops_a_row_that_spent_nothing(monkeypatch):
+    record = _local(
+        ("default", _bucket("m", 1_000, 100, cost=0.25)),
+        ("resolution_judge", _bucket("m", 0, 0)),
+    )
+    _wire_usage(monkeypatch, record)
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "bucket"])
+
+    assert result.exit_code == 0, result.output
+    assert "default" in result.output
+    # A bucket with no tokens is not a row of the table.
+    assert "resolution_judge" not in result.output
+
+
+def test_conv_usage_json_groups_carry_money(monkeypatch):
+    _wire_usage(monkeypatch, _with_buckets())
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "model", "--json"])
+
+    payload = json.loads(result.output)
+    assert payload["by"] == "model"
+    groups = {row["key"]: row for row in payload["groups"]}
+    assert groups["claude-sonnet-4-5"]["cost"] == {"amount": 1.55, "currency": "USD"}
+    assert groups["default"]["cost"] == {"amount": 0.3, "currency": "USD"}
+    # `models` keeps its old shape: a count per model, not an object.
+    assert payload["models"] == {"claude-sonnet-4-5": 1_069_000, "default": 112_000}
+
+
+def test_conv_usage_json_has_no_groups_unless_by_was_asked(monkeypatch):
+    _wire_usage(monkeypatch, _with_buckets())
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--json"])
+
+    payload = json.loads(result.output)
+    assert "by" not in payload and "groups" not in payload
+
+
+def test_conv_usage_says_where_the_money_came_from(monkeypatch):
+    """Once, under the table: the record does not say which figure was billed."""
+    _wire_usage(monkeypatch, _with_buckets())
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "bucket"])
+
+    assert result.output.count("estimated from model pricing") == 1
+
+
+def test_conv_usage_says_nothing_about_estimates_when_unpriced(monkeypatch):
+    record = _local(("default", _bucket("m", 1_000, 100)))
+    _wire_usage(monkeypatch, record)
+
+    result = CliRunner().invoke(main, ["conv", "usage", CID[:8], "--by", "bucket"])
+
+    assert result.exit_code == 0, result.output
+    assert "$" not in result.output
+    assert "estimated from model pricing" not in result.output

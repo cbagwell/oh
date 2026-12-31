@@ -16,18 +16,37 @@ apart, so `cost` stays None and the text surfaces say `unpriced` rather than
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 
 USD = "USD"
-#: A `task` sub-agent's bucket is keyed `task:<Task.id>`, so the prefix is what
-#: separates delegated usage from the agent's own.
+#: The two bucket-key shapes the SDK writes, and the only names this module knows:
+#: a delegated sub-agent is `task:<Task.id>`
+#: (`openhands-tools/openhands/tools/task/manager.py:544`) and a switched-in LLM
+#: profile is `profile:<name>`
+#: (`openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py:2371`).
+#: Everything else is an install's own `usage_id` (`llm.py:684-690`, whose field
+#: default is just `"default"`) and is shown verbatim.
 SUBAGENT_PREFIX = "task:"
+PROFILE_PREFIX = "profile:"
 
-#: The bucket ids that mean "the conversation's own LLM": the SDK's default usage
-#: id, and the id the agent server gives the agent. A gauge like the last turn is
-#: read from here first, because a delegated `task:` bucket's turn is not the
-#: parent's however large that bucket is.
-AGENT_BUCKETS = ("default", "agent")
+#: `MetricsSnapshot.model_name`'s field default (`metrics.py:93`). A session that
+#: never set a model keeps it, and a delegated `task:` bucket keeps it too, so a
+#: row can end up printing it. Used only to explain that row: nothing groups or
+#: attributes on this value — the grouping key is whatever string the record
+#: carries, so an install that names its model `default` is unaffected.
+PLACEHOLDER_MODEL = "default"
+
+#: What to say when money is on screen. A record does not say whether a figure was
+#: billed by the provider or estimated from model pricing: the SDK keeps that basis
+#: per call (`costs[].source`, `telemetry.py:569-613`) and `MetricsSnapshot` drops
+#: the list (`metrics.py:90-97`), so neither plane exposes it. The sentence is
+#: therefore scoped to the amounts that were not reported, rather than claiming
+#: every figure is an estimate — a provider-reported charge passes through as-is.
+MONEY_DISCLAIMER = (
+    "amounts the provider did not report are estimated from model pricing — "
+    "may differ from what your provider bills"
+)
 
 
 def abbr(value: int | float) -> str:
@@ -102,6 +121,155 @@ class Tokens:
         return self.total > 0
 
 
+def tokens_json(tokens: Tokens) -> dict:
+    """The token counters `--json` prints, with the resolved total last."""
+    return {
+        "prompt": tokens.prompt,
+        "completion": tokens.completion,
+        "cache_read": tokens.cache_read,
+        "cache_write": tokens.cache_write,
+        # Present for shape stability: the agent server reports it, and cloud
+        # always reports 0 because its snapshot rebuild drops it.
+        "reasoning": tokens.reasoning,
+        # Appended, not derived by the caller: a consumer that summed
+        # prompt+completion would reproduce the cached-input bug this module
+        # fixed, so the resolved figure travels with the parts.
+        "total": tokens.total,
+    }
+
+
+def cost_json(cost_by_currency: dict[str, float]) -> dict:
+    """The money members of a `--json` payload: one amount, or null when unpriced.
+
+    A single currency prints `{"cost": {"amount", "currency"}}`; two or more print
+    `"cost": null` plus the per-currency map, because there is no single amount to
+    state. A zero amount is unpriced, never `$0.00`.
+    """
+    data: dict = {"cost": None}
+    if len(cost_by_currency) == 1:
+        currency, amount = next(iter(cost_by_currency.items()))
+        if amount > 0:
+            data["cost"] = {"amount": round(amount, 6), "currency": currency}
+    if len(cost_by_currency) > 1:
+        data["cost_by_currency"] = dict(sorted(cost_by_currency.items()))
+    return data
+
+
+def money_text(cost_by_currency: dict[str, float]) -> str | None:
+    """`$1.8342 USD`, `<$0.0001 USD`, `USD 1.0000 + EUR 2.0000`, or None.
+
+    Never `$0.00`: an unpriced model and a free one are indistinguishable, so
+    saying nothing is the only honest option. A price too small to render at four
+    decimals prints as a bound instead of rounding to the zero this avoids —
+    applied per currency, so a mixed record with one sub-cent component cannot
+    smuggle a `0.0000` back in — and a record that mixes currencies lists each
+    amount rather than summing unlike units.
+    """
+
+    def amount_text(amount: float, symbol: bool) -> str:
+        prefix = "$" if symbol else ""
+        if round(amount, 4) == 0:
+            return f"<{prefix}0.0001"
+        return f"{prefix}{amount:.4f}"
+
+    if len(cost_by_currency) > 1:
+        # The code leads here, so the currency symbol would only repeat it.
+        return " + ".join(
+            f"{code} {amount_text(amount, symbol=False)}"
+            for code, amount in sorted(cost_by_currency.items())
+        )
+    if len(cost_by_currency) != 1:
+        return None
+    currency, amount = next(iter(cost_by_currency.items()))
+    if amount <= 0:
+        return None
+    return f"{amount_text(amount, symbol=currency == USD)} {currency}"
+
+
+def currency_of(cost_by_currency: dict[str, float]) -> str | None:
+    """The one currency of the money, or None when it mixes several."""
+    if len(cost_by_currency) == 1:
+        return next(iter(cost_by_currency))
+    return None
+
+
+def amount_of(cost_by_currency: dict[str, float]) -> float | None:
+    """The amount, or None when unpriced or mixing currencies."""
+    currency = currency_of(cost_by_currency)
+    if currency is None:
+        return None
+    amount = cost_by_currency[currency]
+    return amount if amount > 0 else None
+
+
+def hit_rate(tokens: Tokens) -> float | None:
+    """`cache_read / input_tokens`, or None with no input to measure."""
+    denominator = tokens.input_tokens
+    if denominator <= 0:
+        return None
+    return tokens.cache_read / denominator
+
+
+def bucket_kind(name: str) -> str:
+    """A human label for a bucket key, from the shapes the SDK writes.
+
+    `task:<id>` is a delegated sub-agent and `profile:<name>` a switched-in LLM
+    profile. Any other key — `default`, `condenser`, `my-agent`, whatever an
+    install names its LLM — returns "" and is shown verbatim by the caller: the
+    usage id is configurable, so a bare key cannot be interpreted safely.
+    """
+    if name.startswith(SUBAGENT_PREFIX):
+        return "sub-agent"
+    if name.startswith(PROFILE_PREFIX):
+        return "switched-in profile"
+    return ""
+
+
+def model_label(model: str) -> str:
+    """A snapshot's `model_name`, exactly as recorded.
+
+    The SDK leaves the field at `"default"` when a session never set one
+    (`metrics.py:93`), which is missing data rather than a model, and a
+    delegated `task:` bucket keeps that placeholder instead of the model it ran
+    on. Renaming it here would invent a category the record does not have, so
+    callers print the recorded string and explain the placeholder once.
+    """
+    return model
+
+
+def attributable(
+    usage: Usage | None,
+    by: str,
+    model: str | None = None,
+) -> dict[str, tuple[Tokens, dict[str, float]]]:
+    """One conversation's rows, money included: each bucket's own spend.
+
+    A bucket's `accumulated_cost` is that session's own ledger — `Metrics.add_cost`
+    increments only its own total (and mirrors into a rollup when one is attached),
+    and `Telemetry` calls it only when the response carried a price, so a session
+    whose provider reported none simply stays at 0. Summing the buckets of a model
+    is therefore the exact figure, not a guess: `ffb941ec` books 0.0268 on its
+    `default` session and 0 on its later `profile:` session, and the two add up to
+    the conversation's total.
+    """
+    parts = split(usage, by, model)
+    return {key: value for key, value in parts.items() if value[0].total or value[1]}
+
+
+def breakdown_unavailable(host_kind: str) -> str:
+    """Why there is no per-bucket split, in the plane's own terms."""
+    if host_kind == "cloud":
+        return "this plane reports one total, not a breakdown"
+    return "this record carries no per-bucket usage"
+
+
+def merged_money(into: dict[str, float], other: dict[str, float]) -> dict[str, float]:
+    """A copy of `into` with `other` added per currency; unlike units never mix."""
+    total = dict(into)
+    _add_currencies(total, other)
+    return total
+
+
 @dataclass(frozen=True)
 class Usage:
     """A conversation's totals, plus the per-bucket split when the record has one."""
@@ -114,12 +282,16 @@ class Usage:
     #: flattens the map away, and on any record without `stats`.
     buckets: dict[str, Tokens] = field(default_factory=dict)
     #: The model each bucket ran on, keyed like `buckets`. A bucket's model is what
-    #: makes `conv usage --by model` possible; the SDK's own rollup gives up and
-    #: says "default" when they differ.
+    #: makes `conv usage --by model` possible; a session that never set one leaves
+    #: the SDK field at its `"default"` placeholder (`metrics.py:93`).
     bucket_models: dict[str, str] = field(default_factory=dict)
     #: Each bucket's money, summed across currencies — for *ordering* only, since
     #: unlike units cannot be added. The readable figures come from `buckets`.
     bucket_costs: dict[str, float] = field(default_factory=dict)
+    #: Each bucket's money split by currency, keyed like `buckets`. `bucket_costs`
+    #: collapses these to one number for ordering; this keeps the units, which is
+    #: what a per-model or per-kind row needs to print money at all.
+    bucket_currencies: dict[str, dict[str, float]] = field(default_factory=dict)
     #: The run's spend cap when the record carries one.
     max_budget: float | None = None
 
@@ -136,26 +308,17 @@ class Usage:
         The denominator is `Tokens.input_tokens`, the same figure `total` adds, so
         the rate and the headline number can never describe different inputs.
         """
-        denominator = self.tokens.input_tokens
-        if denominator <= 0:
-            return None
-        return self.tokens.cache_read / denominator
+        return hit_rate(self.tokens)
 
     @property
     def currency(self) -> str | None:
         """The code `cost` is in; None when the record mixes several."""
-        if len(self.cost_by_currency) == 1:
-            return next(iter(self.cost_by_currency))
-        return None
+        return currency_of(self.cost_by_currency)
 
     @property
     def cost(self) -> float | None:
         """The amount, or None when unpriced or mixing currencies."""
-        currency = self.currency
-        if currency is None:
-            return None
-        amount = self.cost_by_currency[currency]
-        return amount if amount > 0 else None
+        return amount_of(self.cost_by_currency)
 
     @property
     def priced(self) -> bool:
@@ -180,19 +343,7 @@ class Usage:
     def as_dict(self) -> dict:
         """The `usage` object `--json` prints. Money last, and null when unpriced."""
         data: dict = {
-            "tokens": {
-                "prompt": self.tokens.prompt,
-                "completion": self.tokens.completion,
-                "cache_read": self.tokens.cache_read,
-                "cache_write": self.tokens.cache_write,
-                # Present for shape stability: the agent server reports it, and
-                # cloud always reports 0 because its snapshot rebuild drops it.
-                "reasoning": self.tokens.reasoning,
-                # Appended, not derived by the caller: a consumer that summed
-                # prompt+completion would reproduce the cached-input bug this
-                # module just fixed, so the resolved figure travels with the parts.
-                "total": self.tokens.total,
-            },
+            "tokens": tokens_json(self.tokens),
             "cache_hit_rate": self.cache_hit_rate,
             "context_window": self.context_window,
             "per_turn_token": self.per_turn_token,
@@ -201,11 +352,7 @@ class Usage:
             data["buckets"] = {name: tokens.total for name, tokens in self.buckets.items()}
         if self.subagents.spent:
             data["subagents"] = {"tokens": self.subagents.total}
-        data["cost"] = (
-            {"amount": round(self.cost, 6), "currency": self.currency} if self.priced else None
-        )
-        if len(self.cost_by_currency) > 1:
-            data["cost_by_currency"] = dict(sorted(self.cost_by_currency.items()))
+        data.update(cost_json(self.cost_by_currency))
         return data
 
     def size(self) -> str:
@@ -233,31 +380,10 @@ class Usage:
     def money(self) -> str | None:
         """`$1.8342 USD`, or None when there is no price to show.
 
-        Never `$0.00`: an unpriced model and a free one are indistinguishable, so
-        saying nothing is the only honest option. A price too small to render at
-        four decimals prints as a bound (`<$0.0001`) instead of rounding to the
-        zero this avoids — applied per currency, so a mixed record with one
-        sub-cent component cannot smuggle a `0.0000` back in — and a record that
-        mixes currencies lists each amount rather than summing unlike units.
+        The rules live in `money_text`, so a window total and a single record
+        cannot print money differently.
         """
-
-        def amount_text(amount: float, symbol: bool) -> str:
-            prefix = "$" if symbol else ""
-            if round(amount, 4) == 0:
-                return f"<{prefix}0.0001"
-            return f"{prefix}{amount:.4f}"
-
-        if len(self.cost_by_currency) > 1:
-            # The code leads here, so the currency symbol would only repeat it.
-            return " + ".join(
-                f"{code} {amount_text(amount, symbol=False)}"
-                for code, amount in sorted(self.cost_by_currency.items())
-            )
-        amount = self.cost
-        if amount is None:
-            return None
-        currency = self.currency or USD
-        return f"{amount_text(amount, symbol=currency == USD)} {currency}"
+        return money_text(self.cost_by_currency)
 
     def summary(self) -> str:
         """One line for `conv show`: size, split, and the price when there is one."""
@@ -369,6 +495,7 @@ def usage_of(raw: dict | None) -> Usage | None:
         buckets: dict[str, Tokens] = {}
         models: dict[str, str] = {}
         bucket_costs: dict[str, float] = {}
+        bucket_money: dict[str, dict[str, float]] = {}
         currencies: dict[str, float] = {}
         context_window = 0
         per_turn = 0
@@ -384,30 +511,31 @@ def usage_of(raw: dict | None) -> Usage | None:
             # Ordering only: adding unlike units is meaningless, which is why the
             # readable money stays in `cost_by_currency`.
             bucket_costs[str(name)] = sum(bucket_currencies.values())
+            bucket_money[str(name)] = bucket_currencies
             _add_currencies(currencies, bucket_currencies)
             # The gauge is the model's capacity, not this run's usage, so the
             # deepest one is the right pick across buckets.
             context_window = max(context_window, _gauge(snapshot, "context_window"))
             if max_budget is None:
                 max_budget = _amount(snapshot.get("max_budget_per_task")) or None
-        # The last turn is the agent's own LLM's, not whichever bucket ran hottest:
-        # a sub-agent that outweighed the parent would otherwise donate its turn.
+        # The last turn belongs to the conversation's own LLM, not to whichever
+        # bucket ran hottest: a sub-agent that outweighed the parent would
+        # otherwise donate its turn. The buckets to consider are chosen by shape,
+        # never by name — a delegated `task:` or switched-in `profile:` session is
+        # excluded, and whatever else the install called its LLM is a candidate.
         # Three steps, in this order:
-        #   1. the first agent bucket that actually records a turn (`default`
-        #      before `agent`: both name the conversation's own LLM — the SDK's
-        #      usage id and the agent server's — so either is right and the fixed
-        #      order keeps the choice stable);
-        #   2. the first agent bucket present, so a record with no turn drops the
+        #   1. the first such bucket that records a turn;
+        #   2. the first such bucket present, so a record with no turn drops the
         #      clause instead of borrowing a sub-agent's;
-        #   3. the largest bucket, only when the record has no agent bucket at all.
+        #   3. the largest bucket, only when every bucket is a shaped session.
         if buckets:
-            agent_present = [name for name in AGENT_BUCKETS if name in buckets]
+            own = [name for name in buckets if not bucket_kind(name)]
             primary = next(
-                (name for name in agent_present if _gauge(snapshots[name], "per_turn_token") > 0),
+                (name for name in own if _gauge(snapshots[name], "per_turn_token") > 0),
                 None,
             )
-            if primary is None and agent_present:
-                primary = agent_present[0]
+            if primary is None and own:
+                primary = own[0]
             if primary is None:
                 primary = max(buckets, key=lambda name: buckets[name].total)
             per_turn = _gauge(snapshots[primary], "per_turn_token")
@@ -419,6 +547,7 @@ def usage_of(raw: dict | None) -> Usage | None:
             buckets=buckets,
             bucket_models=models,
             bucket_costs=bucket_costs,
+            bucket_currencies=bucket_money,
             max_budget=max_budget,
         )
         return found if found else None
@@ -434,3 +563,129 @@ def usage_of(raw: dict | None) -> Usage | None:
         )
         return found if found else None
     return None
+
+
+@dataclass(frozen=True)
+class Total:
+    """What a window of conversations consumed, and what it could not price.
+
+    Built from `Usage` objects already in hand (`record`) or from one bucket of
+    one (`part`), so a window, a model row and a conversation row are the same
+    arithmetic. `priced`/`unpriced`/`unpriced_tokens`/`without_usage` are only
+    filled for a window: they answer "how much of this total has a price", which
+    is a question about a set of conversations, not about a group inside one.
+    """
+
+    tokens: Tokens = field(default_factory=Tokens)
+    cost_by_currency: dict[str, float] = field(default_factory=dict)
+    #: Conversations folded in so far.
+    conversations: int = 0
+    priced: int = 0
+    unpriced: int = 0
+    unpriced_tokens: int = 0
+    #: Conversations in the window whose record carried no usage at all.
+    without_usage: int = 0
+
+    def record(self, usage: Usage | None) -> Total:
+        """Add one conversation's usage; `None` is a record with no metrics."""
+        if usage is None:
+            return replace(self, without_usage=self.without_usage + 1)
+        found = replace(
+            self,
+            tokens=self.tokens + usage.tokens,
+            cost_by_currency=merged_money(self.cost_by_currency, usage.cost_by_currency),
+            conversations=self.conversations + 1,
+        )
+        if usage.priced:
+            return replace(found, priced=found.priced + 1)
+        return replace(
+            found,
+            unpriced=found.unpriced + 1,
+            unpriced_tokens=found.unpriced_tokens + usage.tokens.total,
+        )
+
+    def part(self, tokens: Tokens, cost_by_currency: dict[str, float]) -> Total:
+        """Add one member of a group: a bucket, or a whole conversation.
+
+        The money is that member's own: a bucket carries its session's ledger, so
+        summing the buckets behind a model or a kind is an exact figure.
+        """
+        return replace(
+            self,
+            tokens=self.tokens + tokens,
+            cost_by_currency=merged_money(self.cost_by_currency, cost_by_currency),
+            conversations=self.conversations + 1,
+        )
+
+    @property
+    def cache_hit_rate(self) -> float | None:
+        return hit_rate(self.tokens)
+
+    @property
+    def currency(self) -> str | None:
+        return currency_of(self.cost_by_currency)
+
+    @property
+    def cost(self) -> float | None:
+        return amount_of(self.cost_by_currency)
+
+    def money(self) -> str | None:
+        return money_text(self.cost_by_currency)
+
+    def as_dict(self) -> dict:
+        """The `usage` member of `oh usage --json`: tokens, hit rate, money."""
+        data: dict = {
+            "tokens": tokens_json(self.tokens),
+            "cache_hit_rate": self.cache_hit_rate,
+        }
+        data.update(cost_json(self.cost_by_currency))
+        return data
+
+
+def split(
+    usage: Usage | None,
+    by: str,
+    model: str | None = None,
+) -> dict[str, tuple[Tokens, dict[str, float]]]:
+    """One conversation's usage cut into the rows `by` asks for.
+
+    `by="bucket"` keeps one row per usage id, which is what `conv usage --by
+    bucket` shows. `by="model"` and `by="kind"` use the per-bucket snapshots when
+    the record has them; when it does not (cloud flattens the map away, and an
+    older record has no stats) the whole record lands in a single row, labelled
+    with the conversation's own model or `all`, so a caller never has to
+    special-case a plane that reports one total. `all` rather than a kind name:
+    the record holds one figure and no buckets, so no kind can be claimed for it.
+    """
+    if not usage:
+        return {}
+    if by == "bucket":
+        return {
+            name: (tokens, dict(usage.bucket_currencies.get(name) or {}))
+            for name, tokens in usage.buckets.items()
+        }
+    if by == "model":
+        if usage.buckets:
+            return _bucket_rows(
+                usage, lambda name: model_label(usage.bucket_models.get(name) or "")
+            )
+        return {model_label(model or ""): (usage.tokens, dict(usage.cost_by_currency))}
+    if by == "kind":
+        if usage.buckets:
+            return _bucket_rows(usage, lambda name: bucket_kind(name) or name)
+        return {"all": (usage.tokens, dict(usage.cost_by_currency))}
+    raise ValueError(f"unknown grouping {by!r}")
+
+
+def _bucket_rows(
+    usage: Usage, key_of: Callable[[str], str]
+) -> dict[str, tuple[Tokens, dict[str, float]]]:
+    rows: dict[str, tuple[Tokens, dict[str, float]]] = {}
+    for name, tokens in usage.buckets.items():
+        key = key_of(name)
+        have_tokens, have_money = rows.get(key, (Tokens(), {}))
+        rows[key] = (
+            have_tokens + tokens,
+            merged_money(have_money, usage.bucket_currencies.get(name) or {}),
+        )
+    return rows

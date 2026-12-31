@@ -69,6 +69,8 @@ Commands, in `oh/cli/`:
   (new/send/lifecycle/tags/delete/download)
 - `auth.py`, `status.py`, `sandbox.py`, `workspace.py`, `resources.py`,
   `dev.py` — the other commands and groups
+- `usage.py` — `oh usage`: a window of conversations summed with `oh/usage.py`'s
+  arithmetic, one page walk of the records `conv list` already fetches
 
 Data, in `oh/`:
 
