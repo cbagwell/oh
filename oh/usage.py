@@ -429,6 +429,30 @@ def _amount(value: object) -> float:
         return 0.0
 
 
+def snapshot_totals(value: object) -> tuple[Tokens, dict[str, float]]:
+    """The cumulative tokens and money in one `stats` event's `value`.
+
+    The value is the stats object, sometimes wrapped in `{"stats": ...}`; the
+    buckets inside are the same `MetricsSnapshot`s the conversation record
+    carries, so a record and its snapshots agree on what a bucket is. Used by
+    `oh/days.py`, which differences a conversation's snapshots into days.
+    """
+    if not isinstance(value, dict):
+        return Tokens(), {}
+    stats = value.get("stats") if isinstance(value.get("stats"), dict) else value
+    snapshots = (stats or {}).get("usage_to_metrics")
+    if not isinstance(snapshots, dict):
+        return Tokens(), {}
+    tokens = Tokens()
+    money: dict[str, float] = {}
+    for snapshot in snapshots.values():
+        if not isinstance(snapshot, dict):
+            continue
+        tokens = tokens + _tokens_of(snapshot)
+        _add_currencies(money, _currency_of(snapshot))
+    return tokens, money
+
+
 def _tokens_of(snapshot: dict) -> Tokens:
     usage = snapshot.get("accumulated_token_usage") or {}
     if not isinstance(usage, dict):

@@ -346,6 +346,39 @@ class Target:
     ) -> int:
         raise NotImplementedError
 
+    def stats_events(
+        self, conversation_id: str, max_events: int | None = None
+    ) -> tuple[list[dict], int, bool]:
+        """The conversation's cumulative `stats` snapshots, plus what the walk cost.
+
+        `stats` is one `key` of `ConversationStateUpdateEvent`, so the API can
+        filter the event kind but not the key: every state update is read and the
+        rest discarded. Returns `(snapshots, state events read, cut short)`, where
+        the last is True when `max_events` stopped the walk before the end — the
+        pages come newest first, so a cut keeps the recent snapshots and leaves
+        the older spend in the first snapshot's baseline.
+        """
+        snapshots: list[dict] = []
+        page_id: str | None = None
+        read = 0
+        while max_events is None or read < max_events:
+            want = 100 if max_events is None else min(100, max_events - read)
+            items, page_id = self.events_page(
+                conversation_id,
+                kind="ConversationStateUpdateEvent",
+                limit=want,
+                page_id=page_id,
+            )
+            if not items:
+                return snapshots, read, False
+            for event in items:
+                read += 1
+                if event.get("key") == "stats":
+                    snapshots.append(event)
+            if not page_id:
+                return snapshots, read, False
+        return snapshots, read, page_id is not None
+
     def search_messages(
         self,
         conversation_id: str,
