@@ -145,9 +145,19 @@ editor is reachable only through the exposed URL and the answer is an internal
 user into the one URL the gate leaves unrewritten. An explicit
 `--host http://localhost:18000` still works.
 
-**Global flags.** `--json`, `--debug` and `--host` work before the group, on
-the group, or on the command (`add_global_flags`). A command's own `--host`
-wins over the global one, then `OH_HOST`, then the configured current host.
+**Global flags.** `--json`, `--debug`, `--host` and `-T`/`--tty` work
+before the group, on the group, or on the command (`add_global_flags`). A
+command's own `--host` wins over the global one, then `OH_HOST`, then the
+configured current host. `-T` (`--tty`) rebuilds `ui.console` and
+`ui.err_console` for a terminal while stdout stays a pipe: colour, the width of
+the terminal `stderr` is attached to (not the 200-column pipe default), and
+therefore the usage footer. That is what `oh conv logs … | less -R` needs — rich
+alone cannot see the terminal the pager draws on — and it makes `guard_secret`
+refuse, since a pager shows the secret on the same screen a terminal would.
+`-T` is the only free capital left (`-t`, `-f`, `-x`, `-o`, `-d`, `-X` and `-h`
+are taken), and it follows `docker run -t`/`kubectl exec -t`'s meaning: pretend
+there is a terminal. Do not reuse the word for `conv exec`, where a real pty
+for the remote command is a different thing.
 
 **Errors.** Every command is wrapped in `@handles_errors`; map exception types
 there, never with a per-command `try`/`except`. A failing command still prints

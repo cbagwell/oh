@@ -492,6 +492,76 @@ def test_guard_secret_refuses_a_terminal(monkeypatch):
     common.guard_secret(force=True)
 
 
+def test_guard_secret_refuses_a_forced_terminal(monkeypatch):
+    from oh import ui
+    from oh.cli import common
+
+    # A pager shows the secret on the same screen a terminal would.
+    monkeypatch.setattr(common.sys, "stdout", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(ui, "FORCED_TERMINAL", True)
+
+    with pytest.raises(common.UsageError):
+        common.guard_secret()
+
+
+def test_force_terminal_accepted_before_and_after_subcommand(tmp_path, monkeypatch):
+    from oh import ui
+
+    calls = []
+    monkeypatch.setattr(ui, "force_terminal", lambda: calls.append(True))
+    monkeypatch.setenv("OH_CONFIG_DIR", str(tmp_path / "oh"))
+    for args in (
+        ["--tty", "conv", "list"],
+        ["-T", "conv", "list"],
+        ["conv", "--tty", "list"],
+        ["conv", "-T", "list"],
+        ["conv", "list", "--tty"],
+        ["conv", "list", "-T"],
+    ):
+        result = CliRunner().invoke(main, args)
+        assert "No such option" not in result.output
+        # No hosts configured: a config error, which means the flag parsed.
+        assert result.exit_code == 2
+    assert len(calls) == 6
+
+
+def test_force_terminal_is_not_a_flag_any_more(monkeypatch):
+    """`--tty` replaced it before release; the old spelling must stay unknown."""
+    from oh import ui
+
+    calls = []
+    monkeypatch.setattr(ui, "force_terminal", lambda: calls.append(True))
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--force-terminal"])
+
+    assert result.exit_code == 2
+    assert "No such option" in result.output
+    assert calls == [], "the option must not exist at all, not quietly work"
+
+
+def test_force_terminal_reconfigures_the_console(monkeypatch):
+    from oh import ui
+
+    class FakeTarget(_FakeTargetBase):
+        def find(self, filters, limit=30):
+            return []
+
+        def count(self, filters):
+            return 0
+
+    monkeypatch.setattr(ui, "console", ui.console)
+    monkeypatch.setattr(ui, "err_console", ui.err_console)
+    monkeypatch.setattr(ui, "FORCED_TERMINAL", False)
+    monkeypatch.setattr(ui, "terminal_width", lambda: 99)
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "-T"])
+
+    assert result.exit_code == 0, result.output
+    assert ui.console.width == 99
+    assert ui.console.is_terminal
+
+
 @pytest.mark.parametrize(
     "args",
     [
