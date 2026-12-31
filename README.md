@@ -82,6 +82,7 @@ oh conv logs 68c7d7ad --kind ActionEvent,ObservationEvent -x   # just the steps,
 oh conv logs 68c7d7ad --source agent --kind MessageEvent -x   # just what the model said and did
 oh conv logs 68c7d7ad --kind ConversationErrorEvent   # why it stopped, when it ended in `error`
 oh conv logs 68c7d7ad -f         # keep the view, print new steps as they arrive (full output)
+oh conv logs 68c7d7ad --from-start --limit all -T | less -R   # the whole conversation, in a pager
 oh conv subagents 68c7d7ad       # sub-agents the agent delegated to, with tokens and their ids
 oh conv logs 68c7d7ad/3f2a       # one sub-agent's own timeline
 oh conv logs 68c7d7ad --sub-agents          # fold each sub-agent into one line at its step
@@ -175,6 +176,76 @@ oh conv delete --yes $(oh conv list --status finished --until 7d --ids --limit 1
 It keeps going past a refusal (reporting it on stderr) and exits `1` if any
 deletion failed; a single id keeps its old output and error contract.
 
+`fzf` turns the same list into a picker: rows in on stdin, TAB to select
+several, the chosen lines back on stdout. Each row carries the full id first,
+then what you actually read — the short id, when it was last updated, its
+status and the title. `--with-nth=2..` keeps the id off the screen while
+`cut -f1` still returns it, and an empty title reads `(untitled)`:
+
+```bash
+# the picker: full id hidden, then short id, updated, status, title
+pick() {
+  oh conv list --json --limit 1000 \
+    | jq -r '.conversations[]
+             | [.id, .id[0:8], (.updated_at[0:16] | gsub("T"; " ")), .status,
+                (if (.title // "") == "" then "(untitled)" else .title end)]
+             | @tsv' \
+    | fzf --delimiter=$'\t' --with-nth=2.. "$@" | cut -f1
+}
+```
+
+The picker hands over the full id, and the eight-character one is only there to
+read: `oh` expands a unique id prefix (`oh conv show 2f4bd7e0` works), but a
+prefix need not be unique — an ambiguous one lists the candidates and exits
+`2`, so the examples pass the whole id.
+
+Archiving is the `archived` tag the sidebar's Archive sets; `conv tags` takes
+the whole selection at once, and a tag is reversible (`--unset` takes it off
+again):
+
+```bash
+# TAB to pick conversations (-m), then archive them
+ids=$(pick -m)
+[ -z "$ids" ] || oh conv tags $ids --set archived=true
+```
+
+`conv delete` takes the same selection, and without `--yes` it prints every id
+and asks before removing anything — the destructive step is the one that stops
+and waits:
+
+```bash
+# the same picker, deleting instead: a cancelled fzf selects nothing, and the
+# test below then makes no call at all
+ids=$(pick -m)
+[ -z "$ids" ] || oh conv delete $ids
+```
+
+`--yes` is the scripted form and skips the question; with no terminal to ask on,
+`conv delete` refuses without it, so a pipeline cannot delete anything
+unattended by accident.
+
+Reading one conversation is `conv logs` and a pager, and `-T` is what makes
+that work. Piped into `less`, stdout is not a terminal, so rich would drop the
+colour and draw for a 200-column screen: rules wider than the window, wrapping
+at arbitrary points. `-T` (short for `--tty`) draws for the terminal the
+pager is on — its width, the colour, and the usage footer — while still
+writing to a pipe. `--from-start` opens at the oldest event instead of the
+newest, and `--limit all` is the whole conversation rather than the newest 50:
+
+```bash
+# read a conversation from the beginning in a pager: -T keeps the markdown and
+# colour right for your terminal, `less -R` is the pager that lets colour through
+id=$(pick)
+[ -z "$id" ] || oh conv logs "$id" --from-start --limit all -T | less -R
+```
+
+`--limit all` reads every event, one request per 100 of them, so it costs what
+the conversation is long — a few seconds for a thousand events. `--scan` is not
+needed for it: the walk only ends at the end of the stream. `-x`/`-xx` and the
+filters still apply, so `… -T -x | less -R` opens each step as you scroll. If
+your `$PAGER` is `less`, `export PAGER='less -R'` makes the `-R` the default
+everywhere.
+
 A local agent server creates each conversation's workspace at
 `~/workspace/project/<id>`, and deleting the conversation leaves the directory
 behind. To find those, walk the id-shaped directories under that root and ask
@@ -225,7 +296,8 @@ uv run ruff format .     # format
 Contributions welcome.
 
 `--debug` prints every request so behaviour is easy to trace, and `--json`,
-`--debug` and `--host` are accepted before or after the command name.
+`--debug`, `--host` and `-T`/`--tty` are accepted before or after the
+command name.
 
 Guidance for agents working on the code (layout and conventions) lives in
 [`AGENTS.md`](https://github.com/cbagwell/oh/blob/main/AGENTS.md).
