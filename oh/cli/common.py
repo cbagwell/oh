@@ -344,6 +344,10 @@ _TIME_UNITS = {"h": "hours", "d": "days", "w": "weeks"}
 #: compares the same moment. They are starts only: `--until mtd` has no meaning.
 PERIOD_STARTS = {"mtd": "month", "ytd": "year"}
 
+#: No lower bound: every conversation the window reaches. A start only, like the
+#: period starts — "until all" is not a bound.
+ALL_TIME = "all"
+
 
 def add_months(when: datetime, months: int) -> datetime:
     """Shift by calendar months, clamping to the last day when the month is shorter.
@@ -366,7 +370,7 @@ def _period_start(period: str) -> datetime:
 
 
 def parse_when(value: str | None, *, allow_period: bool = False) -> datetime | None:
-    """Parse `12h` / `7d` / `2m` / `2w` / `1y`, `mtd` / `ytd`, or an ISO date.
+    """Parse `12h` / `7d` / `2m` / `2w` / `1y`, `mtd` / `ytd` / `all`, or an ISO date.
 
     Hours is the smallest unit, and `m` is a calendar month (that many months back
     from now), as in `key create --expire`. `30m` is therefore thirty months, not
@@ -374,13 +378,19 @@ def parse_when(value: str | None, *, allow_period: bool = False) -> datetime | N
     unparseable time that names the units which do work.
 
     `mtd` and `ytd` are period starts — 00:00 local on the first of the month or
-    year — and only a `--since` can take one: "until the start of this month" is
-    not a window, so `allow_period=False` refuses them.
+    year — and `all` is no lower bound at all. All three are starts: only a
+    `--since` can take one, so `allow_period=False` refuses them ("until the start
+    of this month", or "until no lower bound", is not a window). `all` is a no-op
+    where a `--since` already defaults to no bound, which is every other command.
     """
     if not value:
         return None
     text = value.strip()
     period = text.lower()
+    if period == ALL_TIME:
+        if not allow_period:
+            raise UsageError(f"{text!r} means no lower bound; use it with --since, not --until")
+        return None
     if period in PERIOD_STARTS:
         if not allow_period:
             raise UsageError(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -651,7 +651,7 @@ def test_api_leaves_a_matching_prefix_404_alone(monkeypatch):
 
 
 def test_parse_when_relative_and_iso():
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from oh.cli import UsageError
     from oh.cli.common import parse_when
@@ -4102,7 +4102,7 @@ def test_key_create_expire_counts_from_now(tmp_path, monkeypatch):
 
 
 def test_key_create_expires_at_takes_an_instant_in_any_offset(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     seen = _key_create_cloud(tmp_path, monkeypatch)
 
@@ -4116,7 +4116,7 @@ def test_key_create_expires_at_takes_an_instant_in_any_offset(tmp_path, monkeypa
 
 
 def test_key_create_expires_at_reads_a_bare_date_as_utc(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     seen = _key_create_cloud(tmp_path, monkeypatch)
 
@@ -4310,7 +4310,7 @@ def test_key_create_access_is_case_and_dash_insensitive(tmp_path, monkeypatch):
 
 
 def test_key_create_access_carries_an_expiry_too(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     seen = _key_create_cloud(tmp_path, monkeypatch)
 
@@ -5493,7 +5493,10 @@ def _usage_record(
         model=model,
         tags=tags or {},
         raw=raw,
-        updated_at=updated_at or "2026-12-31T00:00:00Z",
+        # `oh usage` defaults to the last seven days, so a record dated "now" is
+        # inside the window whatever day the suite runs; a test that wants a
+        # particular day passes one (and `--since all` if it predates the window).
+        updated_at=updated_at or datetime.now(timezone.utc).isoformat(),
     )
 
 
@@ -5650,6 +5653,7 @@ def test_usage_by_day_notes_are_a_block_under_a_blank_line(monkeypatch):
             "showing 100 of 240 state events",
             "not read at all",
             "the day rows cover",
+            "the window defaults to 7d",
         ],
     )
 
@@ -5666,6 +5670,17 @@ def test_usage_help_states_the_scan_budget():
     assert "[default: 5000; x>=100]" in flat
 
 
+def test_usage_help_states_the_local_clock_and_the_seven_day_default():
+    result = CliRunner().invoke(main, ["usage", "--help"])
+    flat = " ".join(result.output.split())
+
+    assert result.exit_code == 0, result.output
+    # Both window options say the days are the reader's own wall clock, and the
+    # defaulted window is stated here, not only in the hint under the output.
+    assert flat.count("local wall-clock") == 2
+    assert "Defaults to 7d" in flat
+
+
 def test_usage_json_reports_tokens_money_and_what_is_unpriced(monkeypatch):
     records = [
         _usage_record("a" * 32, prompt=1000, completion=100, cost=0.5),
@@ -5673,7 +5688,8 @@ def test_usage_json_reports_tokens_money_and_what_is_unpriced(monkeypatch):
     ]
     _usage_target(monkeypatch, records, total=2)
 
-    result = CliRunner().invoke(main, ["usage", "--json"])
+    # `--since all` keeps the window unbounded, so `/count` still describes it.
+    result = CliRunner().invoke(main, ["usage", "--since", "all", "--json"])
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
@@ -5847,7 +5863,7 @@ def test_usage_kind_labels_use_sdk_shapes_not_install_names(monkeypatch):
     ]
     _usage_target(monkeypatch, records, total=1)
 
-    result = CliRunner().invoke(main, ["usage", "--by", "kind"])
+    result = CliRunner().invoke(main, ["usage", "--since", "all", "--by", "kind"])
 
     assert result.exit_code == 0, result.output
     assert "my-agent" in result.output
@@ -5921,7 +5937,7 @@ def test_usage_says_when_the_window_was_cut_short(monkeypatch):
     records = [_usage_record("a" * 32), _usage_record("b" * 32)]
     _usage_target(monkeypatch, records, total=9)
 
-    result = CliRunner().invoke(main, ["usage", "--limit", "2"])
+    result = CliRunner().invoke(main, ["usage", "--since", "all", "--limit", "2"])
 
     assert result.exit_code == 0, result.output
     assert "showing 2 of 9 total — raise --limit to 9 to reach them" in result.output
@@ -6063,7 +6079,7 @@ def test_parse_when_refuses_a_period_start_as_an_until():
 def test_parse_when_m_is_a_calendar_month():
     """`m` is a month, the same unit `key create --expire` uses — not a minute."""
     from calendar import monthrange
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from oh.cli.common import add_months, parse_when
 
@@ -6117,7 +6133,7 @@ def test_usage_since_mtd_puts_the_month_start_in_the_window(monkeypatch):
 
 
 def test_conv_list_since_1m_is_a_calendar_month_back(monkeypatch):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from oh.cli.common import add_months
 
@@ -6144,7 +6160,7 @@ def test_conv_list_since_1m_is_a_calendar_month_back(monkeypatch):
 
 
 def test_conv_list_since_2m_is_two_calendar_months_back(monkeypatch):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from oh.cli.common import add_months
 
@@ -6183,7 +6199,7 @@ def test_conv_list_rejects_seconds_and_minutes_as_unparseable(monkeypatch):
 
 def test_conv_list_since_30m_is_thirty_months(monkeypatch):
     """`m` is a month, with no cap: `30m` is thirty months, not half an hour."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from oh.cli.common import add_months
 
@@ -6340,7 +6356,9 @@ def test_usage_by_day_dates_a_conversation_its_events_cannot_split(monkeypatch):
     }
     _usage_target(monkeypatch, [local, cloud], total=2, stats=stats)
 
-    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+    # `--since all`: the dated record is older than the default window, and the
+    # window is not what this test is about.
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--since", "all"])
 
     assert result.exit_code == 0, result.output
     assert f"{_local_day('2026-12-24T23:17:58Z')}*" in result.output
@@ -6351,7 +6369,7 @@ def test_usage_by_day_json_marks_a_dated_row(monkeypatch):
     record = _usage_record("b" * 32, prompt=500, updated_at="2026-12-24T23:17:58Z")
     _usage_target(monkeypatch, [record], total=1)
 
-    result = CliRunner().invoke(main, ["usage", "--by", "day", "--json"])
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--since", "all", "--json"])
 
     payload = json.loads(result.output)
     groups = {row["key"]: row for row in payload["groups"]}
@@ -6402,3 +6420,85 @@ def test_usage_by_day_notes_a_record_that_disagrees_with_its_snapshots(monkeypat
     assert result.exit_code == 0, result.output
     assert "the day rows cover" in result.output
     assert "a record can be ahead of, or behind, its snapshots" in result.output
+
+
+def test_usage_defaults_to_seven_days(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    seen = _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--json"])
+
+    payload = json.loads(result.output)
+    assert payload["window"]["default"] is True
+    since = datetime.fromisoformat(payload["window"]["since"])
+    age = datetime.now(timezone.utc) - since
+    assert timedelta(days=6) < age < timedelta(days=8)
+    assert seen["filters"].since is not None
+
+
+def test_usage_default_window_is_named_and_the_escape_hatch_hinted(monkeypatch):
+    _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1)
+
+    result = CliRunner().invoke(main, ["usage"])
+
+    assert "· last 7d" in result.output
+    assert "--since all scans the whole host" in result.output
+
+
+def test_usage_since_all_removes_the_lower_bound(monkeypatch):
+    seen = _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--since", "all", "--json"])
+
+    payload = json.loads(result.output)
+    assert payload["window"] == {"since": None, "until": None, "default": False}
+    assert seen["filters"].since is None
+
+
+def test_usage_since_all_with_an_until_is_bounded_above_only(monkeypatch):
+    from datetime import datetime
+
+    seen = _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--since", "all", "--until", "7d", "--json"])
+
+    payload = json.loads(result.output)
+    assert payload["window"]["since"] is None
+    assert payload["window"]["default"] is False
+    assert seen["filters"].until is not None
+    assert datetime.fromisoformat(payload["window"]["until"]).tzinfo is not None
+
+
+def test_usage_until_all_is_a_usage_error(monkeypatch):
+    _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--until", "all"])
+
+    assert result.exit_code == 2
+    assert "no lower bound" in result.output
+
+
+def test_conv_list_keeps_no_lower_bound_by_default(monkeypatch):
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    plain = CliRunner().invoke(main, ["conv", "list"])
+    all_time = CliRunner().invoke(main, ["conv", "list", "--since", "all"])
+
+    assert plain.exit_code == 0, plain.output
+    assert seen["filters"].since is None
+    assert all_time.exit_code == 0, all_time.output
+    assert seen["filters"].since is None

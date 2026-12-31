@@ -40,9 +40,14 @@ from .common import (
 #: How many kinds the summary lists before it stops counting them.
 _KINDS_SHOWN = 4
 
+#: The window `oh usage` uses when no `--since`/`--until` is given: the Agent
+#: Canvas and Enterprise budget views open on seven days, and it bounds the event
+#: scan `--by day` introduces.
+DEFAULT_SINCE = "7d"
 
-def _scope_line(target: targets.Target, total: Total, archived: bool | None) -> str:
-    """`local · 15 conversations`, naming the partition only when a flag asked."""
+
+def _scope_line(target: targets.Target, total: Total, archived: bool | None, window: str) -> str:
+    """`local · 15 conversations · last 7d`, naming the partition only when a flag asked."""
     count = total.conversations + total.without_usage
     if archived is True:
         noun = "archived conversation" if count == 1 else "archived conversations"
@@ -50,7 +55,20 @@ def _scope_line(target: targets.Target, total: Total, archived: bool | None) -> 
         noun = "active conversation" if count == 1 else "active conversations"
     else:
         noun = "conversation" if count == 1 else "conversations"
-    return f"{kind_label(target.host.kind)} · {count} {noun}"
+    return f"{kind_label(target.host.kind)} · {count} {noun} · {window}"
+
+
+def _window_label(filters: targets.Filters, *, defaulted: bool) -> str:
+    """The effective window in words, so a default cannot pass for everything.
+
+    `last 7d` when the default supplied it, `since <when>` when the reader asked,
+    and `all time` when they asked for no lower bound.
+    """
+    if filters.since is None:
+        return "all time"
+    if defaulted:
+        return f"last {DEFAULT_SINCE}"
+    return f"since {short_time(filters.since.isoformat())}"
 
 
 def _cost_line(total: Total) -> str:
@@ -89,11 +107,12 @@ def _summary_lines(
     total: Total,
     kinds: dict[str, Total],
     archived: bool | None,
+    window: str,
 ) -> list[str]:
     tokens = total.tokens
     cache = total.cache_hit_rate
     lines = [
-        _scope_line(target, total, archived),
+        _scope_line(target, total, archived, window),
         f"  {'tokens':<9}  {abbr(tokens.input_tokens)} in · {abbr(tokens.completion)} out"
         + (f" · {cache * 100:.0f}% cache hit" if cache is not None else ""),
         f"  {'cost':<9}  {_cost_line(total)}",
@@ -357,12 +376,14 @@ def _window_notes(shown: int, total: int | None, limit: int) -> list[str]:
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.option(
     "--since",
-    help="Only conversations active since this time (7d, 12h, 2m, mtd, ytd, ISO date).",
+    help="Only conversations active since this time (12h, 7d, 2m, mtd, ytd, ISO date; "
+    "`all` for no lower bound). Defaults to 7d, like the budget views. Days are local "
+    "wall-clock, so `mtd` starts at local midnight.",
 )
 @click.option(
     "--until",
-    help="Only conversations active before this time (7d, 12h, 2m, ISO date; "
-    "mtd/ytd belong to --since).",
+    help="Only conversations active before this time (12h, 7d, 2m, ISO date; "
+    "mtd/ytd/all belong to --since). Days are local wall-clock.",
 )
 @click.option(
     "--by",
@@ -404,13 +425,16 @@ def usage(
 ) -> None:
     """Spend and tokens across this host's conversations.
 
-    The totals cover every conversation the window reaches — archived ones
-    included unless a flag says otherwise — and every figure is what the record
-    itself reports: no price is invented, and a cached read is not counted twice.
-    A `--by model` row's money is the sum of that model's own buckets, so it is
-    exact. A row named `default` is the SDK's placeholder for a session that never
-    recorded a model — missing data, not a model called that and not a mix. For
-    one conversation, `oh conv usage <id>`.
+    The window defaults to the last seven days, the span the Agent Canvas and
+    Enterprise budget views open on and a bound on the event scan `--by day`
+    needs; `--since all` scans the whole host instead. The totals cover every
+    conversation the window reaches — archived ones included unless a flag says
+    otherwise — and every figure is what the record itself reports: no price is
+    invented, and a cached read is not counted twice. A `--by model` row's money
+    is the sum of that model's own buckets, so it is exact. A row named `default`
+    is the SDK's placeholder for a session that never recorded a model — missing
+    data, not a model called that and not a mix. For one conversation,
+    `oh conv usage <id>`.
     """
     as_json = ctx.obj["json"]
     partition = archived_partition(archived, active)
@@ -418,7 +442,18 @@ def usage(
     # the search hides them unless asked, while `/count` counts them (measured:
     # 8 counted, 7 returned by default), and a total that silently dropped one
     # would be wrong by that conversation's usage.
-    filters = conversation_filters(since=since, until=until, archived=partition, with_children=True)
+    # A default window, because the event scan behind `--by day` scales with
+    # history and because the Agent Canvas and Enterprise budget views open on
+    # seven days. `--since all` asks for the old unbounded behaviour, and an
+    # explicit `--until` alone keeps it too: a reader who names an end has said
+    # what they want.
+    defaulted = since is None and until is None
+    filters = conversation_filters(
+        since=DEFAULT_SINCE if defaulted else since,
+        until=until,
+        archived=partition,
+        with_children=True,
+    )
     if filters.since and filters.until and filters.until <= filters.since:
         raise UsageError("--until must be after --since")
     resolved = load_resolved(host_arg)
@@ -444,6 +479,9 @@ def usage(
             "window": {
                 "since": filters.since.isoformat() if filters.since else None,
                 "until": filters.until.isoformat() if filters.until else None,
+                # True when the default supplied `since`, so a script can tell a
+                # defaulted window from an asked-for one.
+                "default": defaulted,
             },
             "limit": limit,
             "scanned": len(records),
@@ -516,7 +554,9 @@ def usage(
         return
     notes: list[str] = []
     if not group_by:
-        for line in _summary_lines(target, window, kinds, partition):
+        for line in _summary_lines(
+            target, window, kinds, partition, _window_label(filters, defaulted=defaulted)
+        ):
             ui.console.print(line)
         if window.without_usage:
             ui.hint(
@@ -531,6 +571,10 @@ def usage(
         if group_by == "kind" and not any(item.usage and item.usage.buckets for item in records):
             notes.append(breakdown_unavailable(resolved.host.kind))
     notes += _window_notes(len(records), total, limit)
+    if defaulted:
+        notes.append(
+            f"the window defaults to {DEFAULT_SINCE}; --since all scans the whole host (slower)"
+        )
     ui.notes(notes)
     if _shows_money(window, folded):
         ui.console.print()
