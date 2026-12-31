@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import click
 
 from .. import targets, ui
+from ..days import dated_series, day_series
 from ..usage import (
     MONEY_DISCLAIMER,
     Total,
@@ -209,14 +210,147 @@ def _table(
     ui.table(cols, rows)
 
 
-def _window_hint(shown: int, total: int | None, limit: int) -> None:
+@dataclass
+class DayFold:
+    """A window folded by local day, plus what could not be put on a day."""
+
+    groups: dict[str, Total] = field(default_factory=dict)
+    #: Spend from before each conversation's retained history.
+    baseline: Total = field(default_factory=Total)
+    #: Conversations the event budget never reached.
+    not_split: Total = field(default_factory=Total)
+    reasons: list[str] = field(default_factory=list)
+    #: Days holding at least one whole-conversation (dated) attribution.
+    dated_days: set[str] = field(default_factory=set)
+    #: How many conversations were dated rather than split.
+    dated: int = 0
+    scanned: int = 0
+    total_events: int = 0
+    truncated: bool = False
+
+
+def _fold_days(target: targets.Target, records: list[targets.Conversation], budget: int) -> DayFold:
+    """Fold the window into one row per local day, walking each conversation's snapshots.
+
+    Every conversation is walked, whatever its record looks like: the cloud plane's
+    records carry one flat total, but its *events* still hold the per-bucket
+    snapshots, so a cloud conversation usually splits like a local one. When a
+    conversation has nothing to difference — no snapshots, or only one — its whole
+    total is dated by `updated_at` and marked, rather than left out. Only a
+    conversation the event budget never reached is `not_split`.
+    """
+    folded = DayFold()
+    remaining = budget
+    for item in records:
+        usage = item.usage
+        if usage is None:
+            continue
+        # Count before deciding, so the "N of M" covers every conversation in the
+        # window, not only the ones the budget reached.
+        folded.total_events += target.count_events(item.id, kind="ConversationStateUpdateEvent")
+        if remaining <= 0:
+            folded.not_split = folded.not_split.record(usage)
+            if "budget" not in folded.reasons:
+                folded.reasons.append("budget")
+            continue
+        events, read, cut = target.stats_events(item.id, max_events=remaining)
+        remaining -= read
+        folded.scanned += read
+        folded.truncated = folded.truncated or cut
+        series = day_series(events)
+        if not series.days:
+            series = dated_series(usage, item.updated_at or item.created_at)
+            if series.days:
+                folded.dated += 1
+                folded.dated_days.add(series.days[0].date)
+        if not series.days:
+            folded.not_split = folded.not_split.record(usage)
+            if "no_date" not in folded.reasons:
+                folded.reasons.append("no_date")
+            continue
+        for day in series.days:
+            folded.groups[day.date] = folded.groups.get(day.date, Total()).part(
+                day.ledger, day.cost_by_currency
+            )
+        if series.baseline.spent or series.baseline_cost:
+            folded.baseline = folded.baseline.part(series.baseline_ledger, series.baseline_cost)
+    folded.groups = dict(sorted(folded.groups.items(), reverse=True))
+    return folded
+
+
+def _table_days(folded: DayFold) -> None:
+    """Day, conversations, tokens, share, cost — plus the pre-history baseline."""
+    rows = [(date, group) for date, group in folded.groups.items()]
+    if folded.baseline.tokens.spent or folded.baseline.cost_by_currency:
+        rows.append(("before first snapshot", folded.baseline))
+    if not rows:
+        ui.console.print("[dim]  no conversation in this window could be split into days[/]")
+        return
+    whole = sum(group.tokens.total for _label, group in rows) or 1
+    label_width = max(len(label) for label, _ in rows)
+    cols = [
+        ui.Col("DAY", width=label_width),
+        ui.Col("CONV", width=5),
+        ui.Col("TOKENS", width=9),
+        ui.Col("SHARE", width=6),
+        ui.Col("COST", width=14),
+    ]
+    rendered = []
+    for label, group in rows:
+        shown = f"{label}*" if label in folded.dated_days else label
+        rendered.append(
+            [
+                shown,
+                (str(group.conversations), ui.META_STYLE),
+                (abbr(group.tokens.total), ""),
+                (f"{group.tokens.total / whole * 100:.1f}%", ui.META_STYLE),
+                ui.cell(group.money() or "-", ""),
+            ]
+        )
+    ui.table(cols, rendered)
+
+
+def _day_notes(folded: DayFold, window_total: int) -> list[str]:
+    """What the table could not cover, in the truncation convention's terms."""
+    notes = []
+    if folded.truncated:
+        notes.append(
+            f"showing {folded.scanned} of {folded.total_events} state events — "
+            "raise --scan-events for older days; their spend is in the baseline row"
+        )
+    if folded.dated:
+        notes.append(
+            f"* {folded.dated} conversation{'' if folded.dated == 1 else 's'} placed whole on "
+            "their updated_at day — nothing to difference in the snapshots"
+        )
+    if folded.not_split.conversations:
+        why = " and ".join(
+            {"no_date": "no usable date"}.get(reason, "over the event budget")
+            for reason in folded.reasons
+        )
+        money = folded.not_split.money() or "unpriced"
+        notes.append(
+            f"{folded.not_split.conversations} conversation"
+            f"{'' if folded.not_split.conversations == 1 else 's'} not read at all "
+            f"({why}): {abbr(folded.not_split.tokens.total)} tok · {money}"
+        )
+    covered = sum(group.tokens.total for group in folded.groups.values())
+    covered += folded.baseline.tokens.total + folded.not_split.tokens.total
+    if window_total and covered != window_total:
+        notes.append(
+            f"the day rows cover {abbr(covered)} of the window's {abbr(window_total)} — "
+            "a record can be ahead of, or behind, its snapshots"
+        )
+    return notes
+
+
+def _window_notes(shown: int, total: int | None, limit: int) -> list[str]:
     """The same two branches `conv list` prints when the window is cut short."""
     if total is not None and total > shown:
-        ui.console.print()
-        ui.hint(f"showing {shown} of {total} total — raise --limit to {total} to reach them")
-    elif total is None and shown >= limit:
-        ui.console.print()
-        ui.hint(f"showing {shown} — more may match; raise --limit to scan further")
+        return [f"showing {shown} of {total} total — raise --limit to {total} to reach them"]
+    if total is None and shown >= limit:
+        return [f"showing {shown} — more may match; raise --limit to scan further"]
+    return []
 
 
 @main.command("usage")
@@ -233,8 +367,8 @@ def _window_hint(shown: int, total: int | None, limit: int) -> None:
 @click.option(
     "--by",
     "group_by",
-    type=click.Choice(["model", "kind", "conversation"]),
-    help="Show rows per model, per kind of LLM, or per conversation.",
+    type=click.Choice(["model", "kind", "conversation", "day"]),
+    help="Show rows per model, per kind of LLM, per conversation, or per local calendar day.",
 )
 @click.option(
     "--limit",
@@ -242,6 +376,14 @@ def _window_hint(shown: int, total: int | None, limit: int) -> None:
     show_default=True,
     type=click.IntRange(min=1),
     help="Conversations to scan (one page is 100; raise it to reach older ones).",
+)
+@click.option(
+    "--scan-events",
+    default=5000,
+    show_default=True,
+    type=click.IntRange(min=100),
+    help="State events to read for --by day, 100 per request. The read stops at this "
+    "budget, newest first, so days older than it land in the baseline row.",
 )
 @click.option("--archived", is_flag=True, help="Only archived conversations.")
 @click.option("--active", is_flag=True, help="Only active (non-archived) conversations.")
@@ -255,6 +397,7 @@ def usage(
     until: str | None,
     group_by: str | None,
     limit: int,
+    scan_events: int,
     archived: bool,
     active: bool,
     wide: bool,
@@ -289,7 +432,8 @@ def usage(
         window = Total()
         for item in records:
             window = window.record(item.usage)
-        folded = _fold(records, group_by) if group_by else Folded()
+        days_fold = _fold_days(target, records, scan_events) if group_by == "day" else None
+        folded = _fold(records, group_by) if group_by and group_by != "day" else Folded()
         kinds = _fold(records, "kind").groups if not group_by else {}
         truncated = total is not None and total > len(records)
 
@@ -312,7 +456,44 @@ def usage(
             },
             "without_usage": window.without_usage,
         }
-        if group_by:
+        if days_fold is not None:
+            payload["by"] = "day"
+            payload["groups"] = [
+                {
+                    "key": date,
+                    "label": date,
+                    # True when this day holds a whole-conversation attribution
+                    # rather than measured deltas.
+                    "dated": date in days_fold.dated_days,
+                    "conversations": group.conversations,
+                    "tokens": tokens_json(group.tokens),
+                    "cache_hit_rate": group.cache_hit_rate,
+                    **cost_json(group.cost_by_currency),
+                }
+                for date, group in days_fold.groups.items()
+            ]
+            payload["baseline"] = (
+                {
+                    "tokens": tokens_json(days_fold.baseline.tokens),
+                    "cache_hit_rate": days_fold.baseline.cache_hit_rate,
+                    **cost_json(days_fold.baseline.cost_by_currency),
+                }
+                if days_fold.baseline.tokens.spent or days_fold.baseline.cost_by_currency
+                else None
+            )
+            if days_fold.not_split.conversations:
+                payload["not_split"] = {
+                    "conversations": days_fold.not_split.conversations,
+                    "reasons": list(days_fold.reasons),
+                    "tokens": tokens_json(days_fold.not_split.tokens),
+                    **cost_json(days_fold.not_split.cost_by_currency),
+                }
+            payload["events"] = {
+                "scanned": days_fold.scanned,
+                "total": days_fold.total_events,
+            }
+            payload["dated"] = {"conversations": days_fold.dated}
+        elif group_by:
             payload["by"] = group_by
             payload["groups"] = [
                 {
@@ -333,6 +514,7 @@ def usage(
     if not window.conversations and not window.without_usage:
         ui.warn("no conversations in this window")
         return
+    notes: list[str] = []
     if not group_by:
         for line in _summary_lines(target, window, kinds, partition):
             ui.console.print(line)
@@ -341,11 +523,15 @@ def usage(
                 f"{window.without_usage} conversation"
                 f"{'' if window.without_usage == 1 else 's'} carried no usage at all"
             )
+    elif group_by == "day":
+        _table_days(days_fold)
+        notes += _day_notes(days_fold, window.tokens.total)
     else:
         _table(group_by, folded, records, wide)
         if group_by == "kind" and not any(item.usage and item.usage.buckets for item in records):
-            ui.hint(breakdown_unavailable(resolved.host.kind))
-    _window_hint(len(records), total, limit)
+            notes.append(breakdown_unavailable(resolved.host.kind))
+    notes += _window_notes(len(records), total, limit)
+    ui.notes(notes)
     if _shows_money(window, folded):
         ui.console.print()
         ui.hint(MONEY_DISCLAIMER)

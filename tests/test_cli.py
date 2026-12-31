@@ -5512,9 +5512,14 @@ def _usage_bucket(model, prompt, completion, cache_read=0, cost=0.0):
     return snapshot
 
 
-def _usage_target(monkeypatch, records, *, total=None, kind="local"):
-    """Point `oh usage` at a fixed window, recording the filters it asked for."""
+def _usage_target(monkeypatch, records, *, total=None, kind="local", stats=None):
+    """Point `oh usage` at a fixed window, recording the filters it asked for.
+
+    `stats` maps a conversation id to the state events its walk should see, so a
+    `--by day` test can give one conversation a series and another none.
+    """
     seen = {}
+    events_by_conversation = stats or {}
 
     class FakeTarget(_FakeTargetBase):
         SERVER_FILTERS = frozenset({"since", "until"}) if kind == "cloud" else frozenset()
@@ -5534,6 +5539,15 @@ def _usage_target(monkeypatch, records, *, total=None, kind="local"):
 
         def count(self, filters):
             return len(records) if total is None else total
+
+        def count_events(self, conversation_id, kind=None, body=None):
+            return len(events_by_conversation.get(conversation_id, []))
+
+        def stats_events(self, conversation_id, max_events=None):
+            events = list(events_by_conversation.get(conversation_id, []))
+            if max_events is not None and len(events) > max_events:
+                return events[:max_events], max_events, True
+            return events, len(events), False
 
     fake = FakeTarget()
     fake.host.kind = kind
@@ -5614,6 +5628,42 @@ def test_conv_usage_help_names_the_day_rows_as_local():
 
     assert result.exit_code == 0, result.output
     assert "local calendar day" in flat
+
+
+def test_usage_by_day_notes_are_a_block_under_a_blank_line(monkeypatch):
+    records = [
+        _usage_record(ch * 32, buckets={"default": _usage_bucket("m", 2_000, 160)})
+        for ch in ("a", "b", "c")
+    ]
+    series = [
+        (f"2026-11-{day:02d}T02:00:00+00:00", 25 * day, 2 * day, None) for day in range(1, 81)
+    ]
+    stats = {record.id: _day_events(*series) for record in records}
+    _usage_target(monkeypatch, records, total=3, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--scan-events", "100"])
+
+    assert result.exit_code == 0, result.output
+    _assert_notes_start_after_a_blank_line(
+        result.output,
+        [
+            "showing 100 of 240 state events",
+            "not read at all",
+            "the day rows cover",
+        ],
+    )
+
+
+def test_usage_help_states_the_scan_budget():
+    """The 100 is the page size, not the floor; the budget says what it costs."""
+    result = CliRunner().invoke(main, ["usage", "--help"])
+    flat = " ".join(result.output.split())
+
+    assert result.exit_code == 0, result.output
+    assert "100 per request" in flat
+    assert "stops at this budget" in flat
+    assert "baseline row" in flat
+    assert "[default: 5000; x>=100]" in flat
 
 
 def test_usage_json_reports_tokens_money_and_what_is_unpriced(monkeypatch):
@@ -6188,3 +6238,167 @@ def test_conv_list_accepts_ytd_as_a_since(monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert seen["filters"].since == _local_period_start(year=True)
+
+
+def _day_events(*rows):
+    """`stats` events for a conversation, from (timestamp, prompt, completion, cost)."""
+    out = []
+    for when, prompt, completion, cost in rows:
+        bucket = {
+            "accumulated_token_usage": {
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+            }
+        }
+        if cost is not None:
+            bucket["accumulated_cost"] = cost
+            bucket["cost_by_currency"] = {"USD": cost}
+        out.append(
+            {
+                "kind": "ConversationStateUpdateEvent",
+                "key": "stats",
+                "timestamp": when,
+                "value": {"usage_to_metrics": {"default": bucket}},
+            }
+        )
+    return out
+
+
+def _local_day(when: str) -> str:
+    """The local calendar day a UTC timestamp lands on — the day a row is named for.
+
+    The series is local wall-clock, so a test cannot hardcode a date: CI runs in
+    UTC and a developer's machine does not.
+    """
+    from datetime import datetime
+
+    return datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone().date().isoformat()
+
+
+def test_usage_by_day_splits_the_window_across_local_days(monkeypatch):
+    record = _usage_record(
+        "a" * 32,
+        buckets={"default": _usage_bucket("m", 31_000_000, 1_010_000, cost=0.048)},
+    )
+    stats = {
+        record.id: _day_events(
+            ("2026-11-11T02:00:00+00:00", 1_000, 100, 0.010),
+            ("2026-11-11T03:00:00+00:00", 30_000_000, 1_000_000, 0.045),
+            ("2026-11-12T02:00:00+00:00", 31_000_000, 1_010_000, 0.048),
+        )
+    }
+    _usage_target(monkeypatch, [record], total=1, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    body = result.output.split("DAY", 1)[1]
+    assert _local_day("2026-11-11T03:00:00+00:00") in body
+    assert _local_day("2026-11-12T02:00:00+00:00") in body
+    assert "before first snapshot" in body
+    # Each day carries its own share of the money.
+    assert "$0.0350 USD" in body and "$0.0030 USD" in body
+
+
+def test_usage_by_day_json_carries_days_baseline_and_events(monkeypatch):
+    record = _usage_record(
+        "a" * 32,
+        buckets={"default": _usage_bucket("m", 31_000_000, 1_010_000, cost=0.048)},
+    )
+    stats = {
+        record.id: _day_events(
+            ("2026-11-11T02:00:00+00:00", 1_000, 100, 0.010),
+            ("2026-11-11T03:00:00+00:00", 30_000_000, 1_000_000, 0.045),
+            ("2026-11-12T02:00:00+00:00", 31_000_000, 1_010_000, 0.048),
+        )
+    }
+    _usage_target(monkeypatch, [record], total=1, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--json"])
+
+    payload = json.loads(result.output)
+    assert payload["by"] == "day"
+    assert {row["key"] for row in payload["groups"]} == {
+        _local_day("2026-11-11T03:00:00+00:00"),
+        _local_day("2026-11-12T02:00:00+00:00"),
+    }
+    assert payload["baseline"]["tokens"]["total"] == 1_100
+    assert payload["events"] == {"scanned": 3, "total": 3}
+    days = sum(row["tokens"]["total"] for row in payload["groups"])
+    assert days + payload["baseline"]["tokens"]["total"] == payload["usage"]["tokens"]["total"]
+
+
+def test_usage_by_day_dates_a_conversation_its_events_cannot_split(monkeypatch):
+    """A flat record with no snapshots lands whole on its updated_at day, marked."""
+    local = _usage_record("a" * 32, buckets={"default": _usage_bucket("m", 1_000, 100)})
+    cloud = _usage_record("b" * 32, prompt=500, updated_at="2026-12-24T23:17:58Z")
+    stats = {
+        local.id: _day_events(
+            ("2026-11-11T02:00:00+00:00", 500, 50, None),
+            ("2026-11-12T02:00:00+00:00", 1_000, 100, None),
+        )
+    }
+    _usage_target(monkeypatch, [local, cloud], total=2, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    assert f"{_local_day('2026-12-24T23:17:58Z')}*" in result.output
+    assert "placed whole on" in result.output
+
+
+def test_usage_by_day_json_marks_a_dated_row(monkeypatch):
+    record = _usage_record("b" * 32, prompt=500, updated_at="2026-12-24T23:17:58Z")
+    _usage_target(monkeypatch, [record], total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--json"])
+
+    payload = json.loads(result.output)
+    groups = {row["key"]: row for row in payload["groups"]}
+    assert groups[_local_day("2026-12-24T23:17:58Z")]["dated"] is True
+    assert payload["dated"] == {"conversations": 1}
+    assert payload["events"]["scanned"] == 0
+
+
+def test_usage_by_day_stops_at_the_event_budget_and_says_so(monkeypatch):
+    records = [
+        _usage_record(ch * 32, buckets={"default": _usage_bucket("m", 2_000, 160)})
+        for ch in ("a", "b", "c")
+    ]
+    series = [
+        (f"2026-11-{day:02d}T02:00:00+00:00", 25 * day, 2 * day, None) for day in range(1, 81)
+    ]
+    stats = {record.id: _day_events(*series) for record in records}
+    _usage_target(monkeypatch, records, total=3, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--scan-events", "100"])
+
+    assert result.exit_code == 0, result.output
+    # 100 of 240 events read: one conversation whole, one cut short, one not
+    # reached at all — and each of those is said out loud.
+    assert "showing 100 of 240 state events" in result.output
+    assert "raise --scan-events for older days" in result.output
+    assert "1 conversation not read at all" in result.output
+    assert "over the event budget" in result.output
+
+
+def test_usage_by_day_notes_a_record_that_disagrees_with_its_snapshots(monkeypatch):
+    # The record claims more than its snapshots ever recorded, but there are two
+    # snapshots, so the series still has a day to show.
+    record = _usage_record(
+        "a" * 32,
+        buckets={"default": _usage_bucket("m", 5_000, 500)},
+    )
+    stats = {
+        record.id: _day_events(
+            ("2026-11-11T02:00:00+00:00", 1_000, 100, None),
+            ("2026-11-12T02:00:00+00:00", 2_000, 200, None),
+        )
+    }
+    _usage_target(monkeypatch, [record], total=1, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    assert "the day rows cover" in result.output
+    assert "a record can be ahead of, or behind, its snapshots" in result.output
