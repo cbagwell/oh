@@ -682,12 +682,42 @@ def _event_matches(event: dict, tools: set[str], source: str | None, kinds: set[
     return True
 
 
+#: `--limit all`: no cap on matching events, spelled like `--since all`.
+ALL = "all"
+
+
+def _limit_value(value: str) -> int | None:
+    """`--limit` as a number, or None for `all` (no cap)."""
+    text = (value or "").strip().lower()
+    if text == ALL:
+        return None
+    try:
+        count = int(text)
+    except ValueError:
+        raise UsageError(f"--limit takes a number or `all`, got {value!r}") from None
+    if count < 1:
+        raise UsageError(f"--limit must be at least 1, or `all` (got {value!r})")
+    return count
+
+
+def _scan_budget(limit: int | None, scan: int) -> int | None:
+    """Events the walk may examine, or None for no cap.
+
+    An explicit `--scan` below the limit is raised to it: stopping sooner could
+    only return fewer events than `--limit` asked to see. `0` keeps the default
+    of ten times the limit, and `--limit all` has no cap at all.
+    """
+    if limit is None:
+        return None
+    return max(scan, limit) if scan else limit * 10
+
+
 def _collect_events(
     target: targets.Target,
     conversation_id: str,
     *,
-    limit: int,
-    scan: int,
+    limit: int | None,
+    scan: int | None,
     kinds: set[str],
     source: str | None,
     tools: set[str],
@@ -701,23 +731,26 @@ def _collect_events(
     `task` delegations seen and whether the walk reached the end of the stream:
     `False` means the counts are lower bounds, because `--limit` or `--scan` cut
     the window short.
+
+    `limit` and `scan` are already resolved (`_limit_value`, `_scan_budget`):
+    None means no cap, and a walk with no cap only ever ends at the end of the
+    stream, so it can never report itself truncated.
     """
     # The events API takes one kind; a list has to be filtered client-side.
     push_kind = next(iter(kinds)) if len(kinds) == 1 else None
-    budget = scan or limit * 10
     matches: list[dict] = []
     seen_tools: set[str] = set()
     delegations = 0
     scanned = 0
     page_id = None
     exhausted = False
-    while len(matches) < limit:
-        remaining = budget - scanned
-        if remaining <= 0:
+    while limit is None or len(matches) < limit:
+        remaining = None if scan is None else scan - scanned
+        if remaining is not None and remaining <= 0:
             break
         batch, page_id = target.events_page(
             conversation_id,
-            limit=min(100, remaining),
+            limit=100 if remaining is None else min(100, remaining),
             kind=push_kind,
             source=source,
             sort_order=sort_order,
@@ -734,7 +767,7 @@ def _collect_events(
                 delegations += 1
             if _event_matches(event, tools, source, kinds):
                 matches.append(event)
-                if len(matches) >= limit:
+                if limit is not None and len(matches) >= limit:
                     break
         if not page_id:
             exhausted = True
@@ -742,7 +775,7 @@ def _collect_events(
     return (
         matches,
         scanned,
-        not exhausted and len(matches) < limit,
+        limit is not None and not exhausted and len(matches) < limit,
         seen_tools,
         delegations,
         exhausted,
@@ -954,7 +987,7 @@ def _log_subagent(
     selector: str,
     *,
     start: bool,
-    limit: int,
+    limit: int | None,
     kinds: set[str],
     tools: set[str],
     source: str | None,
@@ -989,7 +1022,10 @@ def _log_subagent(
         sub = subagents.select(selector, subs)
 
     matched = [event for event in sub.events if _event_matches(event, tools, source, kinds)]
-    ordered = matched[:limit] if from_start else matched[-limit:]
+    if limit is None:
+        ordered = matched
+    else:
+        ordered = matched[:limit] if from_start else matched[-limit:]
     if as_json:
         click.echo(jsonlib.dumps(ordered, indent=2))
         return None
@@ -1489,17 +1525,17 @@ def conv_usage(
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.option(
     "--limit",
-    default=50,
+    default="50",
     show_default=True,
-    type=click.IntRange(min=1),
-    help="Matching events to show.",
+    metavar="N|all",
+    help="Matching events to show: N, or `all` for no cap (it reads the whole stream).",
 )
 @click.option(
     "--scan",
     default=0,
     show_default=True,
     type=click.IntRange(min=0),
-    help="Events to examine before stopping (0 = 10x --limit).",
+    help="Events to examine before stopping (0 = 10x --limit; never below --limit).",
 )
 @click.option(
     "--kind",
@@ -1578,12 +1614,22 @@ def conv_logs(
     view and prints new steps as they arrive, at `-xx` unless `-x` says
     otherwise.
 
+    The window is the newest `--limit` matches. `--limit all` reads the whole
+    stream (one request per 100 events, so it costs what the conversation is
+    long), and `--scan` — events examined — is never smaller than `--limit`.
+
     `CONVERSATION/<sub-agent>` reads one sub-agent's own timeline instead — the
     ids come from `oh conv subagents`.
     """
     as_json = ctx.obj["json"]
     tools = _name_set(tool_filters)
     kinds = _name_set(kind_filters)
+    limit = _limit_value(limit)
+    if limit is None and scan:
+        # `all` is a promise of the whole stream; a scan cap is the one thing that
+        # could quietly break it, so refuse the pair rather than pick a winner.
+        raise UsageError("--limit all reads the whole stream; drop --scan, which caps the walk")
+    budget = _scan_budget(limit, scan)
     conversation_part, selector = subagents.split_address(conversation)
     if selector and follow:
         raise UsageError("a sub-agent timeline has no live stream; drop -f")
@@ -1659,7 +1705,7 @@ def conv_logs(
             target,
             conversation_id,
             limit=limit,
-            scan=scan,
+            scan=budget,
             kinds=kinds,
             source=source_filter,
             tools=tools,

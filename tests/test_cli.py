@@ -2912,6 +2912,27 @@ def test_conv_logs_limit_counts_matches_not_events(monkeypatch):
 
 
 def test_conv_logs_scan_bound_stops_and_says_so(monkeypatch):
+    """A scan above the limit is still a stop, and the view says it was cut."""
+    target = _LogsTarget(
+        [
+            [_logs_event("MessageEvent", source="user")] * 2 + _terminal_command(id="a"),
+            [_logs_event("MessageEvent", source="user")] * 4,
+            [_logs_event("MessageEvent", source="user")],
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(
+        main, ["conv", "logs", "c1", "--tool", "terminal", "--limit", "5", "--scan", "6", "--raw"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "examined 6 event(s) and stopped" in result.output
+    assert [call["limit"] for call in target.calls] == [6, 2]
+
+
+def test_conv_logs_scan_below_the_limit_is_raised_to_it(monkeypatch):
+    """`--scan 2 --limit 5` examines five events, not two: the answer is not cut."""
     target = _LogsTarget(
         [
             [_logs_event("MessageEvent", source="user"), *_terminal_command(id="a")],
@@ -2925,8 +2946,102 @@ def test_conv_logs_scan_bound_stops_and_says_so(monkeypatch):
     )
 
     assert result.exit_code == 0, result.output
-    assert "examined 2 event(s) and stopped" in result.output
-    assert len(target.calls) == 1
+    assert "examined" not in result.output
+    # Five events were examined, so both pages were read.
+    assert [call["limit"] for call in target.calls] == [5, 2]
+    assert result.output.count("ActionEvent") == 2
+
+
+def test_conv_logs_scan_default_is_ten_times_the_limit(monkeypatch):
+    target = _LogsTarget([[_logs_event("MessageEvent", source="user")] * 4] * 3)
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--limit", "4", "--raw"])
+
+    assert result.exit_code == 0, result.output
+    # 0 keeps the old default: a 40-event budget is ten pages of four.
+    assert [call["limit"] for call in target.calls] == [40]
+
+
+def test_conv_logs_limit_all_reads_the_whole_stream(monkeypatch):
+    target = _LogsTarget(
+        [
+            [_logs_event("MessageEvent", source="user", id="a")],
+            _terminal_command(id="b"),
+            [_logs_event("MessageEvent", source="agent", id="c")],
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--limit", "all", "--raw"])
+
+    assert result.exit_code == 0, result.output
+    assert "examined" not in result.output
+    for event_id in ("a", "b", "c"):
+        assert event_id in result.output
+    # Nothing was cut, so no hint claims a lower bound either.
+    assert "sub-agent delegation" not in result.output
+
+
+def test_conv_logs_limit_all_keeps_the_json_shape(monkeypatch):
+    target = _LogsTarget(
+        [[_logs_event("MessageEvent", source="user", id="a")], _terminal_command(id="b")]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--limit", "all", "--json"])
+
+    assert result.exit_code == 0, result.output
+    events = json.loads(result.output)
+    assert isinstance(events, list)
+    assert [event["id"] for event in events] == ["a", "b", "b-obs"]
+
+
+def test_conv_logs_limit_all_with_from_start_keeps_the_oldest_first(monkeypatch):
+    target = _LogsTarget(
+        [
+            [_logs_event("MessageEvent", source="user", id="oldest")],
+            [_logs_event("MessageEvent", source="agent", id="newest")],
+        ]
+    )
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(
+        main, ["conv", "logs", "c1", "--limit", "all", "--from-start", "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [event["id"] for event in json.loads(result.output)] == ["oldest", "newest"]
+
+
+def test_conv_logs_limit_all_refuses_a_scan_cap(monkeypatch):
+    _fake_target(monkeypatch, _LogsTarget([[]]))
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--limit", "all", "--scan", "10"])
+
+    assert result.exit_code == 2
+    assert "drop --scan" in result.output
+
+
+@pytest.mark.parametrize("value", ["nope", "0", "-3", "1.5"])
+def test_conv_logs_limit_rejects_anything_but_a_count_or_all(monkeypatch, value):
+    _fake_target(monkeypatch, _LogsTarget([[]]))
+
+    result = CliRunner().invoke(main, ["conv", "logs", "c1", "--limit", value])
+
+    assert result.exit_code == 2
+    assert "--limit" in result.output
+
+
+def test_conv_logs_help_names_the_window_rules():
+    result = CliRunner().invoke(main, ["conv", "logs", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "N|all" in result.output
+    assert "never below --limit" in result.output
+    # The short alias and the long name share the help line, so both are
+    # discoverable.
+    assert "-T, --tty" in result.output
 
 
 def test_conv_logs_source_filter_is_applied_client_side(monkeypatch):
