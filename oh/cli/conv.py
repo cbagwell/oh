@@ -23,17 +23,6 @@ def conv() -> None:
     """Work with conversations: lifecycle, messages, files and links."""
 
 
-def _archived_partition(archived: bool, active: bool) -> bool | None:
-    """Tri-state partition filter: None means both."""
-    if archived and active:
-        raise UsageError("--active and --archived are mutually exclusive")
-    if archived:
-        return True
-    if active:
-        return False
-    return None
-
-
 def _archived_label(item: targets.Conversation) -> str:
     if not targets.is_archived(item):
         return "-"

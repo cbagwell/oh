@@ -361,6 +361,21 @@ def parse_tags(pairs: tuple[str, ...]) -> dict[str, str]:
     return tags
 
 
+def archived_partition(archived: bool, active: bool) -> bool | None:
+    """Tri-state partition filter: None means both.
+
+    Shared by every command that takes `--archived`/`--active`, so the flags mean
+    the same thing (and refuse the same combination) wherever they appear.
+    """
+    if archived and active:
+        raise UsageError("--active and --archived are mutually exclusive")
+    if archived:
+        return True
+    if active:
+        return False
+    return None
+
+
 def conversation_filters(
     *,
     status: str | None = None,
