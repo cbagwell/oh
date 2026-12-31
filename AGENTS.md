@@ -503,7 +503,14 @@ on the agent server and **silently ignored** by the cloud API (it drops unknown
 params rather than rejecting them), and neither plane filters by tool. So
 re-check every filter client-side, and keep `--limit` (matches to show)
 separate from `--scan` (events to examine) — see `_collect_events` in
-`conv_read.py`.
+`conv_read.py`. `conv logs --limit` also takes `all` (no cap: the whole stream,
+spelled like `--since all`), and `--scan` is never smaller than `--limit`: an
+explicit smaller value is raised to it, because a budget below the limit could
+only return fewer events than were asked for. `all` with an explicit `--scan`
+is a usage error — a cap cannot promise a whole stream — and a walk with no cap
+ends only at the end of the stream, so it is never reported as truncated.
+`conv list`, `conv find` and `usage` keep their numeric `--limit`: there it is
+a host-wide scan, and their hints already name the total to raise it to.
 
 **Verbosity, not views.** `conv logs` has one shape flag (`--raw`) and one
 detail knob: `-x` expands each step with a capped output preview, `-xx` with
