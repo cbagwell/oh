@@ -6,7 +6,6 @@ import json as jsonlib
 import re
 import shlex
 import sys
-from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 
 import click
@@ -23,6 +22,7 @@ from ..models import (
 )
 from .common import (
     UsageError,
+    add_months,
     cloud_target,
     guard_secret,
     handles_errors,
@@ -289,17 +289,6 @@ _EXPIRE_RE = re.compile(r"^(\d+)([hdwmy])$")
 _EXPIRE_UNITS = ("h", "d", "w", "m", "y")
 
 
-def _add_months(when: datetime, months: int) -> datetime:
-    """Add calendar months, clamping to the last day when the month is shorter.
-
-    A key made on the 31st should expire on the 30th (or the 28th/29th) rather
-    than sliding into the following month, which is what adding days would do.
-    """
-    index = when.month - 1 + months
-    year, month = when.year + index // 12, index % 12 + 1
-    return when.replace(year=year, month=month, day=min(when.day, monthrange(year, month)[1]))
-
-
 def parse_expiry(text: str) -> datetime:
     """Resolve `12h` / `30d` / `2w` / `6m` / `1y` to an instant, counted from now (UTC)."""
     match = _EXPIRE_RE.match(text.strip().lower())
@@ -319,7 +308,7 @@ def parse_expiry(text: str) -> datetime:
             return now + timedelta(days=amount)
         if unit == "w":
             return now + timedelta(weeks=amount)
-        return _add_months(now, amount * (12 if unit == "y" else 1))
+        return add_months(now, amount * (12 if unit == "y" else 1))
     except (OverflowError, ValueError) as exc:
         raise UsageError(f"--expire {text!r} is past the last representable date") from exc
 
