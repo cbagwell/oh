@@ -53,6 +53,23 @@ class NotReady(TargetError):
         self.status_code = status_code
 
 
+def _validation_messages(detail: list) -> str:
+    """FastAPI's validation errors are a list of dicts; keep only their messages.
+
+    A 422 from the app server is `{"detail": [{"loc": [...], "msg": "...", ...}]}`,
+    whose repr is unreadable. The `msg` already names what was wrong ("Tag key
+    'acpserver' is managed by the server and cannot be changed"), so flatten it.
+    """
+    messages = []
+    for item in detail:
+        if isinstance(item, dict):
+            message = " ".join(str(item.get("msg") or "").split())
+            message = re.sub(r"^Value error,\s*", "", message)
+            if message:
+                messages.append(message)
+    return "; ".join(messages)
+
+
 def error_detail(response: httpx.Response) -> str:
     """Best-effort human-readable reason from an error response."""
     content_type = response.headers.get("content-type", "")
@@ -65,7 +82,10 @@ def error_detail(response: httpx.Response) -> str:
             detail = body.get("detail") or body.get("message") or body.get("error") or ""
         else:
             detail = body
-        text = detail if isinstance(detail, str) else repr(detail)
+        if isinstance(detail, list):
+            text = _validation_messages(detail) or repr(detail)
+        else:
+            text = detail if isinstance(detail, str) else repr(detail)
         return " ".join(text.split())[:200]
     title = re.search(r"<title>(.*?)</title>", response.text or "", re.S | re.I)
     label = " ".join((title.group(1) if title else "").split()) or "non-JSON response"
