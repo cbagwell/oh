@@ -127,8 +127,15 @@ def _print_footer(footer: str | None, *, missing: str | None = None) -> None:
     is_flag=True,
     help="Only active (non-archived) conversations.",
 )
-@click.option("--since", help="Only conversations updated since this time (7d, 12h, ISO date).")
-@click.option("--until", help="Only conversations updated before this time.")
+@click.option(
+    "--since",
+    help="Only conversations updated since this time (7d, 12h, 2m, mtd, ytd, ISO date).",
+)
+@click.option(
+    "--until",
+    help="Only conversations updated before this time (7d, 12h, 2m, ISO date; "
+    "mtd/ytd belong to --since).",
+)
 @click.option(
     "--tree",
     "tree",
@@ -492,9 +499,14 @@ def conv_show(ctx: click.Context, conversation: str, host_arg: str | None) -> No
     help="Only search active (non-archived) conversations.",
 )
 @click.option(
-    "--since", help="Only search conversations updated since this time (7d, 12h, ISO date)."
+    "--since",
+    help="Only search conversations updated since this time (7d, 12h, 2m, mtd, ytd, ISO date).",
 )
-@click.option("--until", help="Only search conversations updated before this time.")
+@click.option(
+    "--until",
+    help="Only search conversations updated before this time (7d, 12h, 2m, ISO date; "
+    "mtd/ytd belong to --since).",
+)
 @click.option(
     "--scan",
     default=30,

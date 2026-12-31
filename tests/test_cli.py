@@ -4518,17 +4518,18 @@ def test_key_create_help_states_the_units_and_the_utc_rule():
 def test_parse_expiry_m_is_a_calendar_month():
     from datetime import datetime, timedelta, timezone
 
-    from oh.cli.resources import _add_months, parse_expiry
+    from oh.cli.common import add_months
+    from oh.cli.resources import parse_expiry
 
     # Jan 31 + 1m is Feb 28 (Feb 29 in a leap year): clamped, not 30 days, not Mar 3.
-    assert _add_months(datetime(2026, 1, 31, 12, tzinfo=timezone.utc), 1) == datetime(
+    assert add_months(datetime(2026, 1, 31, 12, tzinfo=timezone.utc), 1) == datetime(
         2026, 2, 28, 12, tzinfo=timezone.utc
     )
-    assert _add_months(datetime(2028, 1, 31, 12, tzinfo=timezone.utc), 1) == datetime(
+    assert add_months(datetime(2028, 1, 31, 12, tzinfo=timezone.utc), 1) == datetime(
         2028, 2, 29, 12, tzinfo=timezone.utc
     )
     # y is exactly twelve months, so a leap day clamps rather than rolling over.
-    assert _add_months(datetime(2028, 2, 29, 12, tzinfo=timezone.utc), 12) == datetime(
+    assert add_months(datetime(2028, 2, 29, 12, tzinfo=timezone.utc), 12) == datetime(
         2029, 2, 28, 12, tzinfo=timezone.utc
     )
 
@@ -5902,3 +5903,213 @@ def test_conv_usage_and_oh_usage_agree_on_the_same_conversation(monkeypatch):
     assert one["usage"]["tokens"] == group["tokens"]
     assert one["usage"]["cache_hit_rate"] == group["cache_hit_rate"]
     assert one["usage"]["cost"] == group["cost"]
+
+
+def _local_period_start(*, year: bool = False):
+    """The instant `mtd`/`ytd` should resolve to: 00:00 local, first of the period."""
+    from datetime import datetime
+
+    now = datetime.now().astimezone()
+    if year:
+        now = now.replace(month=1)
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def test_parse_when_accepts_month_and_year_to_date():
+    from oh.cli.common import parse_when
+
+    assert parse_when("mtd", allow_period=True) == _local_period_start()
+    assert parse_when("MTD", allow_period=True) == _local_period_start()
+    assert parse_when("ytd", allow_period=True) == _local_period_start(year=True)
+    # A period start is not an offset: one month back from now is a different day.
+    assert parse_when("1m") != _local_period_start()
+
+
+def test_parse_when_refuses_a_period_start_as_an_until():
+    from oh.cli import UsageError
+    from oh.cli.common import parse_when
+
+    for value in ("mtd", "ytd"):
+        with pytest.raises(UsageError) as exc:
+            parse_when(value)
+        assert "use it with --since" in str(exc.value)
+
+
+def test_parse_when_m_is_a_calendar_month():
+    """`m` is a month, the same unit `key create --expire` uses — not a minute."""
+    from calendar import monthrange
+    from datetime import datetime, timezone
+
+    from oh.cli.common import add_months, parse_when
+
+    now = datetime.now(timezone.utc)
+    found = parse_when("1m")
+    previous_month = now.month - 1 or 12
+    previous_year = now.year if now.month > 1 else now.year - 1
+
+    assert (found.year, found.month) == (previous_year, previous_month)
+    # The day is clamped, so Jan 31 back one month is Dec 31 and Mar 31 is Feb 28.
+    assert found.day == min(now.day, monthrange(found.year, found.month)[1])
+    assert add_months(datetime(2026, 3, 31, tzinfo=timezone.utc), -1) == datetime(
+        2026, 2, 28, tzinfo=timezone.utc
+    )
+    assert add_months(datetime(2026, 1, 31, tzinfo=timezone.utc), -1) == datetime(
+        2025, 12, 31, tzinfo=timezone.utc
+    )
+
+
+def test_conv_list_since_mtd_starts_at_the_first_of_the_month(monkeypatch):
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--since", "mtd"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["filters"].since == _local_period_start()
+
+
+def test_usage_since_mtd_puts_the_month_start_in_the_window(monkeypatch):
+    from datetime import datetime
+
+    _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--since", "mtd", "--json"])
+
+    payload = json.loads(result.output)
+    assert datetime.fromisoformat(payload["window"]["since"]) == _local_period_start()
+
+
+def test_conv_list_since_1m_is_a_calendar_month_back(monkeypatch):
+    from datetime import datetime, timezone
+
+    from oh.cli.common import add_months
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--since", "1m"])
+
+    assert result.exit_code == 0, result.output
+    expected = add_months(datetime.now(timezone.utc), -1)
+    assert abs((seen["filters"].since - expected).total_seconds()) < 120
+
+
+def test_conv_list_since_2m_is_two_calendar_months_back(monkeypatch):
+    from datetime import datetime, timezone
+
+    from oh.cli.common import add_months
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--since", "2m"])
+
+    assert result.exit_code == 0, result.output
+    expected = add_months(datetime.now(timezone.utc), -2)
+    assert abs((seen["filters"].since - expected).total_seconds()) < 120
+
+
+def test_conv_list_rejects_seconds_and_minutes_as_unparseable(monkeypatch):
+    """They are not units this grammar has; the error names the ones that work."""
+    _fake_target(monkeypatch, _FakeTargetBase())
+
+    for value in ("30min", "90s", "5sec"):
+        result = CliRunner().invoke(main, ["conv", "list", "--since", value])
+        assert result.exit_code == 2, (value, result.output)
+        assert f"cannot parse time {value!r}" in result.output
+        assert "12h, 7d, 2m, mtd, ytd" in result.output
+
+
+def test_conv_list_since_30m_is_thirty_months(monkeypatch):
+    """`m` is a month, with no cap: `30m` is thirty months, not half an hour."""
+    from datetime import datetime, timezone
+
+    from oh.cli.common import add_months
+
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    for value, months in (("30m", 30), ("13m", 13)):
+        result = CliRunner().invoke(main, ["conv", "list", "--since", value])
+        assert result.exit_code == 0, result.output
+        expected = add_months(datetime.now(timezone.utc), -months)
+        assert abs((seen["filters"].since - expected).total_seconds()) < 120
+
+
+def test_conv_list_rejects_a_period_start_as_until(monkeypatch):
+    _fake_target(monkeypatch, _FakeTargetBase())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--until", "mtd"])
+
+    assert result.exit_code == 2
+    assert "use it with --since" in result.output
+
+
+def test_conv_list_accepts_ytd_as_a_since(monkeypatch):
+    seen = {}
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find(self, filters, limit=20):
+            seen["filters"] = filters
+            return []
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--since", "ytd"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["filters"].since == _local_period_start(year=True)

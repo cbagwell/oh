@@ -7,6 +7,7 @@ import json as jsonlib
 import os
 import re
 import sys
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 
 import click
@@ -330,23 +331,77 @@ def load_resolved(host_arg: str | None) -> resolve.Resolved:
     return resolve.resolve(cfglib.load(), host_arg)
 
 
-RELATIVE_TIME_RE = re.compile(r"^(\d+)([mhdw])$")
-_TIME_UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+RELATIVE_TIME_RE = re.compile(r"^(\d+)(h|d|w|m|y)$")
+#: Hours is the smallest unit, and `m` is a calendar month — the same unit `key
+#: create --expire` uses. Seconds and minutes are not spellings this grammar
+#: knows, so they fall through to the unparseable-time error.
+_TIME_UNITS = {"h": "hours", "d": "days", "w": "weeks"}
+
+#: Period starts, spelled out because they are calendar questions, not offsets:
+#: `mtd` is "this month so far" and `ytd` "this year so far". They start at 00:00
+#: in the machine's local time, because a budget that resets on the 1st resets on
+#: the reader's wall clock; the instant is then sent with its offset, so the server
+#: compares the same moment. They are starts only: `--until mtd` has no meaning.
+PERIOD_STARTS = {"mtd": "month", "ytd": "year"}
 
 
-def parse_when(value: str | None) -> datetime | None:
-    """Parse `7d` / `12h` / `30m` / `2w` or an ISO date into an aware datetime."""
+def add_months(when: datetime, months: int) -> datetime:
+    """Shift by calendar months, clamping to the last day when the month is shorter.
+
+    A window or an expiry on the 31st should land on the 30th (or the 28th/29th)
+    rather than sliding into the following month, which is what adding days would
+    do. Negative counts go back, which is how `--since 2m` is computed.
+    """
+    index = when.month - 1 + months
+    year, month = when.year + index // 12, index % 12 + 1
+    return when.replace(year=year, month=month, day=min(when.day, monthrange(year, month)[1]))
+
+
+def _period_start(period: str) -> datetime:
+    """00:00 local on the first day of the current month or year."""
+    now = datetime.now().astimezone()
+    if PERIOD_STARTS[period] == "year":
+        now = now.replace(month=1)
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def parse_when(value: str | None, *, allow_period: bool = False) -> datetime | None:
+    """Parse `12h` / `7d` / `2m` / `2w` / `1y`, `mtd` / `ytd`, or an ISO date.
+
+    Hours is the smallest unit, and `m` is a calendar month (that many months back
+    from now), as in `key create --expire`. `30m` is therefore thirty months, not
+    half an hour; anything the grammar does not know (`90s`, `30min`) fails as an
+    unparseable time that names the units which do work.
+
+    `mtd` and `ytd` are period starts — 00:00 local on the first of the month or
+    year — and only a `--since` can take one: "until the start of this month" is
+    not a window, so `allow_period=False` refuses them.
+    """
     if not value:
         return None
     text = value.strip()
-    match = RELATIVE_TIME_RE.match(text.lower())
+    period = text.lower()
+    if period in PERIOD_STARTS:
+        if not allow_period:
+            raise UsageError(
+                f"{text!r} marks the start of a period; use it with --since, not --until"
+            )
+        return _period_start(period)
+    match = RELATIVE_TIME_RE.match(period)
     if match:
-        delta = timedelta(**{_TIME_UNITS[match.group(2)]: int(match.group(1))})
-        return datetime.now(timezone.utc) - delta
+        count, unit = int(match.group(1)), match.group(2)
+        now = datetime.now(timezone.utc)
+        if unit == "m":
+            return add_months(now, -count)
+        if unit == "y":
+            return add_months(now, -12 * count)
+        return now - timedelta(**{_TIME_UNITS[unit]: count})
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise UsageError(f"cannot parse time {value!r}; use 7d, 12h or an ISO date") from exc
+        raise UsageError(
+            f"cannot parse time {value!r}; use 12h, 7d, 2m, mtd, ytd or an ISO date"
+        ) from exc
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
@@ -399,7 +454,7 @@ def conversation_filters(
         workspace=os.path.expanduser(workspace) if workspace else None,
         title_contains=title_contains,
         tags=parse_tags(tag_pairs),
-        since=parse_when(since),
+        since=parse_when(since, allow_period=True),
         until=parse_when(until),
         has_tags=has_tags,
         without_tags=without_tags,
