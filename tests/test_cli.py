@@ -3559,6 +3559,150 @@ def test_conv_delete_single_id_json_keeps_its_shape(monkeypatch):
     assert json.loads(result.stdout) == {"conversation_id": "aa".ljust(32, "0"), "deleted": True}
 
 
+def _tags_harness(monkeypatch, *, refusals=(), missing=(), rejected=None):
+    """Point `conv tags` at a target that records patches and can refuse some ids.
+
+    `rejected` is a `(id_prefix, error)` pair for the cloud 422 case: the server
+    refuses the whole patch, so the fake raises the error `oh` would show.
+    """
+    from oh.cli import conv_actions
+
+    applied: list[tuple[str, dict]] = []
+
+    class FakeTarget(_FakeTargetBase):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def conversation(self, value):
+            if value in missing:
+                raise targets_mod.NotFound(f"not found: {value}")
+            return Conversation(id=value.ljust(32, "0"), title="Tagged")
+
+        def get(self, conversation_id):
+            return Conversation(id=conversation_id, tags={"team": "platform"})
+
+        def update_tags(self, conversation_id, patch):
+            if conversation_id[:2] in refusals:
+                raise targets_mod.TargetError(f"{conversation_id[:2]} is archived")
+            if rejected is not None and conversation_id[:2] == rejected[0]:
+                raise rejected[1]
+            applied.append((conversation_id, dict(patch)))
+            tags = {"team": "platform"}
+            tags.update({key: value for key, value in patch.items() if value is not None})
+            return tags
+
+    monkeypatch.setattr(conv_actions, "load_resolved", lambda arg: SimpleNamespace(host=object()))
+    monkeypatch.setattr(targets_mod, "target_for", lambda host, client=None: FakeTarget())
+    return applied
+
+
+def test_conv_tags_applies_a_batch_and_counts_it(monkeypatch):
+    applied = _tags_harness(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "tags", "aa", "bb", "--set", "team=platform"])
+
+    assert result.exit_code == 0, result.output
+    assert [cid[:2] for cid, _patch in applied] == ["aa", "bb"]
+    assert all(patch == {"team": "platform"} for _cid, patch in applied)
+    assert result.output.count("tagged") == 3, "one line per id, then the count"
+    assert "2 conversations tagged" in result.output
+
+
+def test_conv_tags_resolves_every_id_before_changing_any(monkeypatch):
+    applied = _tags_harness(monkeypatch, missing={"bb"})
+
+    result = CliRunner().invoke(main, ["conv", "tags", "aa", "bb", "--set", "team=platform"])
+
+    assert result.exit_code == 1
+    assert "not found: bb" in result.output
+    assert applied == []
+
+
+def test_conv_tags_keeps_going_after_one_refusal(monkeypatch):
+    applied = _tags_harness(monkeypatch, refusals={"aa"})
+
+    result = CliRunner().invoke(main, ["conv", "tags", "aa", "bb", "--set", "team=platform"])
+
+    assert result.exit_code == 1
+    assert "aa".ljust(32, "0") in result.stderr
+    assert "archived" in result.stderr
+    assert [cid[:2] for cid, _patch in applied] == ["bb"]
+    assert "1 of 2 conversations tagged" in result.output
+
+
+def test_conv_tags_applies_a_repeated_id_once(monkeypatch):
+    applied = _tags_harness(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "tags", "aa", "aa", "--set", "team=platform"])
+
+    assert result.exit_code == 0, result.output
+    assert [cid[:2] for cid, _patch in applied] == ["aa"]
+    # One conversation left after de-duplication, so it reads as a single id.
+    assert "tagged" not in result.output
+
+
+def test_conv_tags_refuses_a_multi_id_read(monkeypatch):
+    applied = _tags_harness(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "tags", "aa", "bb"])
+
+    assert result.exit_code == 2
+    assert "give one id to read tags; several need --set or --unset" in result.output
+    assert applied == []
+
+
+def test_conv_tags_refuses_json_for_several_ids(monkeypatch):
+    applied = _tags_harness(monkeypatch)
+
+    result = CliRunner().invoke(main, ["conv", "tags", "aa", "bb", "--set", "k=v", "--json"])
+
+    assert result.exit_code == 2
+    assert "run it once per id" in result.output
+    assert applied == []
+
+
+def test_conv_tags_single_id_json_is_unchanged(monkeypatch):
+    applied = _tags_harness(monkeypatch)
+
+    edited = CliRunner().invoke(main, ["conv", "tags", "aa", "--set", "team=platform", "--json"])
+    read = CliRunner().invoke(main, ["conv", "tags", "aa", "--json"])
+
+    assert edited.exit_code == 0, edited.output
+    assert read.exit_code == 0, read.output
+    expected = {"conversation_id": "aa".ljust(32, "0"), "tags": {"team": "platform"}}
+    assert json.loads(edited.stdout) == expected
+    assert json.loads(read.stdout) == expected
+    assert [cid[:2] for cid, _patch in applied] == ["aa"]
+
+
+def test_conv_tags_batch_keeps_going_past_a_422(monkeypatch):
+    """A managed key is the server's error: one id fails, the rest still apply."""
+    from oh.errors import TargetError
+
+    applied = _tags_harness(
+        monkeypatch,
+        rejected=(
+            "aa",
+            TargetError(
+                "/api/v1/app-conversations/aa returned 422: Tag key 'acpserver' is "
+                "managed by the server and cannot be changed",
+                status_code=422,
+            ),
+        ),
+    )
+
+    result = CliRunner().invoke(main, ["conv", "tags", "aa", "bb", "--set", "acpserver=x"])
+
+    assert result.exit_code == 1
+    assert "aa".ljust(32, "0") in result.stderr
+    assert "Tag key 'acpserver' is managed by the server and cannot be changed" in result.stderr
+    assert [cid[:2] for cid, _patch in applied] == ["bb"]
+    assert "1 of 2 conversations tagged" in result.output
+
+
 def test_conv_delete_several_ids_json_batches_the_result(monkeypatch):
     _delete_harness(monkeypatch, refusals={"aa"})
 

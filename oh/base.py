@@ -460,13 +460,14 @@ class Target:
     def _patch_tags(self, conversation_id: str, merged: dict, patch: dict) -> None:
         raise NotImplementedError
 
-    def update_tags(self, conversation_id: str, patch: dict) -> tuple[dict, list[str]]:
-        """Merge tag edits into the conversation and read back what stuck.
+    def update_tags(self, conversation_id: str, patch: dict) -> dict:
+        """Merge tag edits into the conversation and return the tags as stored.
 
         The planes differ: the app server *merges* tags and deletes with an
         explicit `null`, while the agent server *replaces* the whole map. Each
-        `_patch_tags` sends the payload its server understands. Not atomic, and
-        some keys are server-owned. Returns (tags as stored, keys that did not stick).
+        `_patch_tags` sends the payload its server understands. A key the server
+        will not take is an error from that server (cloud answers 422), never a
+        value to be read back and compared.
         """
         current = self.get(conversation_id).tags or {}
         merged = dict(current)
@@ -476,15 +477,7 @@ class Target:
             else:
                 merged[key] = value
         self._patch_tags(conversation_id, merged, patch)
-        after = self.get(conversation_id).tags or {}
-        missed = []
-        for key, value in patch.items():
-            if value is None:
-                if key in after:
-                    missed.append(key)
-            elif after.get(key) != value:
-                missed.append(key)
-        return after, missed
+        return self.get(conversation_id).tags or {}
 
     # -- secrets ---------------------------------------------------------
     def secrets(self, limit: int = 50) -> list[dict]:

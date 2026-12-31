@@ -163,6 +163,23 @@ for the remote command is a different thing.
 there, never with a per-command `try`/`except`. A failing command still prints
 its `--json` payload before the error line, so scripts get structure either way.
 
+**Bulk tag edits.** `conv tags` takes several ids and applies one
+`--set`/`--unset` patch to each: every id is resolved before any change
+(`_unique_by_id`, as `conv delete` does), a per-id failure is reported with its
+id and the rest still apply, and the run exits `1` if anything failed. One id
+keeps the old shape — the resulting tags, `--json`, and the error surfacing —
+and a repeated id is applied once, which is why `aa aa` reads as a single id.
+Reading several ids is a usage error, and so is `--json` with several: neither
+has a shape worth inventing, so that is one call per id. There is no
+confirmation prompt, because a tag is reversible where a delete is not; a batch
+echoes each id it changed and ends with a count, so a bulk edit is visible.
+A key the server will not take is that server's own error, not something to
+reconcile: cloud answers 422 and `errors.error_detail` flattens FastAPI's
+`detail[].msg` into one readable line, so `oh` prints the server's reason
+("Tag key 'acpserver' is managed by the server and cannot be changed"). Do not
+add a read-back comparison for keys that "did not stick": live cloud refuses
+them instead of keeping its own value, and the local plane never refuses one.
+
 **Parent/child conversations.** A conversation launched by another one names
 it in `parent_conversation_id`, and both planes report it on every row, so
 `oh` carries it as `Conversation.parent_id` and `--json` prints it as

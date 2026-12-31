@@ -174,8 +174,18 @@ def _lifecycle(
     conv.command(verb)(click.argument("conversation", required=True)(wrapped))
 
 
+def _print_tags(tags: dict) -> None:
+    if not tags:
+        ui.warn("no tags")
+        return
+    ui.table(
+        [ui.Col("KEY", width=20), ui.Col("VALUE")],
+        [[(key, ui.ID_STYLE), value] for key, value in sorted(tags.items())],
+    )
+
+
 @conv.command("tags")
-@click.argument("conversation")
+@click.argument("conversation", nargs=-1, required=True)
 @click.option(
     "--set",
     "set_pairs",
@@ -191,12 +201,16 @@ def _lifecycle(
 @handles_errors
 def conv_tags(
     ctx: click.Context,
-    conversation: str,
+    conversation: tuple[str, ...],
     set_pairs: tuple[str, ...],
     unset_keys: tuple[str, ...],
     host_arg: str | None,
 ) -> None:
-    """Show or edit a conversation's tags (the UI calls them labels)."""
+    """Show or edit a conversation's tags (the UI calls them labels).
+
+    One id prints its tags; several ids need `--set` or `--unset`, which apply to
+    every one of them. Tags are reversible: `--unset` removes one again.
+    """
     as_json = ctx.obj["json"]
     patch: dict = {}
     for pair in set_pairs:
@@ -207,31 +221,45 @@ def conv_tags(
     for key in unset_keys:
         patch[key] = None
 
-    resolved = load_resolved(host_arg)
-    with targets.target_for(resolved.host) as target:
-        conversation_id = target.resolve_id(conversation)
-        if patch:
-            tags, missed = target.update_tags(conversation_id, patch)
-        else:
-            tags, missed = target.get(conversation_id).tags or {}, []
+    if not patch and len(conversation) > 1:
+        raise UsageError("give one id to read tags; several need --set or --unset")
+    if as_json and len(conversation) > 1:
+        # No batch shape is worth inventing: one record's tags is the payload.
+        raise UsageError("--json prints one conversation's tags; run it once per id")
 
-    if as_json:
-        click.echo(
-            jsonlib.dumps(
-                {"conversation_id": conversation_id, "tags": tags, "not_applied": missed},
-                indent=2,
-            )
-        )
-        return
-    if not tags:
-        ui.warn("no tags")
-    else:
-        ui.table(
-            [ui.Col("KEY", width=20), ui.Col("VALUE")],
-            [[(key, ui.ID_STYLE), value] for key, value in sorted(tags.items())],
-        )
-    for key in missed:
-        ui.warn(f"the server kept its own value for {ui.escape(repr(key))} (server-owned tag)")
+    resolved = load_resolved(host_arg)
+    failures = 0
+    with targets.target_for(resolved.host) as target:
+        # Resolve every id before changing any: a typo or an ambiguous prefix
+        # must not leave a batch half-applied.
+        items = _unique_by_id([_conversation_only(target, value) for value in conversation])
+
+        if len(items) == 1:
+            item = items[0]
+            tags = target.update_tags(item.id, patch) if patch else target.get(item.id).tags or {}
+            if as_json:
+                click.echo(jsonlib.dumps({"conversation_id": item.id, "tags": tags}, indent=2))
+                return
+            _print_tags(tags)
+            return
+
+        changed = 0
+        for item in items:
+            try:
+                target.update_tags(item.id, patch)
+            except targets.TargetError as exc:
+                # One refusal does not stop the rest: report it with the id and
+                # carry on, then exit non-zero below.
+                failures += 1
+                ui.warn(f"{item.id}: {exc}")
+                continue
+            changed += 1
+            ui.success(f"tagged [host]{item.id}[/]")
+
+    if failures:
+        ui.note(f"{changed} of {len(items)} conversations tagged")
+        sys.exit(1)
+    ui.note(f"{changed} conversations tagged")
 
 
 def _unique_by_id(items: list[targets.Conversation]) -> list[targets.Conversation]:
