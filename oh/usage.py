@@ -155,6 +155,29 @@ def cost_json(cost_by_currency: dict[str, float]) -> dict:
     return data
 
 
+def budget_phrase(spent: float | None, limit: float | None) -> tuple[str, float] | None:
+    """`("17.5% of budget", 0.175)`, `("100.4% of budget, over cap", 1.004)`, or None.
+
+    One rule set feeds both the cost line and the meter `conv show` prints, and
+    `oh budget` prints the same phrase for the same two figures. Three rules:
+
+    - None when either figure is missing: a fabricated `0%` is the number this
+      module exists to keep off the screen.
+    - the phrase says `of budget`, never `over budget`: `150% over budget` reads
+      as 2.5x the cap when the spend is 1.5x of it.
+    - going over is *said*, not left to the rounding: 5.02 against 5.00 is 100.4%,
+      which rounds to a bare `100%` and would understate it, so the boundary gets
+      a decimal and the phrase gains `over cap`.
+    """
+    if spent is None or not limit:
+        return None
+    ratio = spent / limit
+    percent = ratio * 100
+    at_boundary = round(percent) == 100 and abs(percent - 100) > 1e-9
+    figure = f"{percent:.1f}%" if at_boundary else f"{percent:.0f}%"
+    return f"{figure} of budget" + (", over cap" if ratio > 1 else ""), ratio
+
+
 def money_text(cost_by_currency: dict[str, float]) -> str | None:
     """`$1.8342 USD`, `<$0.0001 USD`, `USD 1.0000 + EUR 2.0000`, or None.
 

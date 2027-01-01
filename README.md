@@ -76,6 +76,9 @@ oh usage                         # spend and tokens across every conversation on
 oh usage --by model --since 7d   # where last week's spend went
 oh usage --since mtd             # month to date: what this month has cost so far
 oh usage --since all --include-deleted   # cloud: also the conversations you deleted
+oh budget                        # spend against your budget: cycle cap, or credits left
+oh budget --users                # ... and the per-user rows (needs an admin or owner role)
+oh budget --json                 # ... plus the spend figures, which the table leaves out
 oh conv logs 68c7d7ad            # ends with what it cost: tokens, cache, price when priced
 oh conv logs 68c7d7ad --json     # raw events for scripts (no footer, nothing extra read)
 oh conv logs 68c7d7ad --tool terminal -xx   # the shell session, every line of output

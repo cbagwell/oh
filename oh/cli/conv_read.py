@@ -21,6 +21,7 @@ from ..usage import (
     amount_of,
     breakdown_unavailable,
     bucket_kind,
+    budget_phrase,
     cost_json,
     hit_rate,
     model_label,
@@ -1230,17 +1231,10 @@ def _budget(usage: Usage) -> tuple[str | None, str | None, float | None]:
     """`(cost-line suffix, phrase for the meter, ratio of the cap spent)`.
 
     One calculation feeds both lines, so the two can never print different
-    percentages. Three rules it has to keep:
-
-    - `None` ratio means the spend is not a number this record can give — an
-      unpriced run, or one that mixes currencies with no single total. Nothing
-      downstream may turn that into `0%`, because a fabricated zero is the figure
-      this module exists to keep off the screen.
-    - the phrase says `of budget`, never `over budget`: `150% over budget` reads
-      as 2.5x the cap when the spend is 1.5x of it.
-    - going over is *said*, not left to the rounding: 5.02 against 5.00 is 100.4%,
-      which rounds to a bare `100%` and would understate it, so the boundary gets
-      a decimal and the phrase gains `over cap`.
+    percentages; the percentage rules themselves live in `usage.budget_phrase`,
+    which `oh budget` reads too. A `None` ratio means the spend is not a number
+    this record can give — an unpriced run, or one that mixes currencies with no
+    single total — and nothing downstream may turn that into `0%`.
     """
     if not usage.max_budget:
         return None, None, None
@@ -1252,11 +1246,10 @@ def _budget(usage: Usage) -> tuple[str | None, str | None, float | None]:
             f"spend unknown (cap of {cap})",
             None,
         )
-    ratio = spent / usage.max_budget
-    percent = ratio * 100
-    at_boundary = round(percent) == 100 and abs(percent - 100) > 1e-9
-    figure = f"{percent:.1f}%" if at_boundary else f"{percent:.0f}%"
-    phrase = f"{figure} of budget" + (", over cap" if ratio > 1 else "")
+    result = budget_phrase(spent, usage.max_budget)
+    if result is None:  # spent is a number and the cap is set, so this cannot happen
+        raise AssertionError("budget_phrase returned nothing for a numeric spend and a cap")
+    phrase, ratio = result
     return f"budget {cap} ({phrase})", phrase, ratio
 
 

@@ -96,7 +96,13 @@ def raise_for_error(response: httpx.Response, path: str) -> None:
     """Map a non-2xx response onto the error hierarchy."""
     if response.status_code in (401, 403):
         detail = error_detail(response)
-        raise AuthRejected("credential rejected" + (f": {detail}" if detail else ""))
+        # The code travels with the error because the two mean different things to
+        # a caller that reads several routes: a 401 is the credential, a 403 is one
+        # route's gate, which may be worth a note rather than a failed command.
+        raise AuthRejected(
+            "credential rejected" + (f": {detail}" if detail else ""),
+            status_code=response.status_code,
+        )
     if response.status_code == 404:
         detail = error_detail(response)
         raise NotFound(

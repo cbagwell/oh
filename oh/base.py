@@ -49,6 +49,10 @@ class Target:
     #: still returns it; the agent server has no such route, so a flag that asks
     #: for them is a cloud-only flag rather than a filter every plane can honour.
     HAS_DELETED = False
+    #: Whether this plane keeps a spend ledger with a budget. Cloud reads LiteLLM
+    #: through the organization routes, which outlive a deleted conversation and
+    #: cannot be windowed by one; the agent server has no budget route at all.
+    HAS_BUDGETS = False
 
     def __init__(self, host: Host, client: httpx.Client | None = None) -> None:
         self.host = host

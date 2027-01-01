@@ -73,6 +73,9 @@ Commands, in `oh/cli/`:
   arithmetic, one page walk of the records `conv list` already fetches
   (`--include-deleted` walks the organization list instead, the only route that
   still returns a deleted row)
+- `budget.py` — `oh budget`: spend against a budget, from the LLM proxy's ledger
+  rather than from conversation records (two shapes: an Enterprise cycle cap, a
+  hosted credits balance)
 
 Data, in `oh/`:
 
@@ -80,6 +83,10 @@ Data, in `oh/`:
 - `models.py` — pure types: `Conversation`, `Filters`, `event_text`, id helpers
 - `usage.py` — tokens, cache, context and (when priced) money, read off a
   record already fetched; no request of its own, nothing written to disk
+- `budget.py` — the two budget shapes and their arithmetic: a cycle cap
+  (`spent`/`limit`/`left`, plus `available` when both caps are known) and a
+  hosted credits balance whose spend figures are `--json` only, plus the
+  per-member rows; pure data, no requests
 - `transport.py` — HTTP plumbing, request logging, response → error mapping
 - `base.py` — the abstract `Target`: resolve, list, scan, lifecycle
 - `cloud.py`, `local.py` — the two planes
@@ -408,6 +415,80 @@ say so rather than quietly reporting a total. The same list has no archived
 partition and reports no sandbox state for a deleted row, so `--archived` /
 `--active` with `--include-deleted` is a usage error rather than a silent no-op
 (`--active` would keep every deleted row while reading as a filter).
+
+**`oh budget` reads the proxy's ledger, not conversation rows.** That is what
+makes it survive the deletion that costs `oh usage --include-deleted` its rows —
+and what makes it impossible to window: the routes are cycle-to-date or lifetime,
+never per-day or per-conversation. Two shapes, chosen by `budgets/me`'s `enabled`
+rather than by host:
+
+- Enterprise: `GET /api/organizations/{org_id}/budgets/me` gives the caller's own
+  block plus the org's two totals. `GET .../budgets` adds the policy (`reset_day`,
+  `unmapped_spend`, `reconciliation_state`, `budget_policy_matches`) and a member
+  page, and needs `edit_org_settings`, so a plain member gets the first route
+  only: the org line then comes from `budgets/me`'s `org_monthly_limit` /
+  `org_current_spend`, and the notes say what could not be read. `current_spend`
+  is already re-baselined at rollover, so `left` is `monthly_limit -
+  current_spend` computed in `oh/budget.py`, never a server field.
+- Hosted: `GET .../members/financial` for the caller's row (`lifetime_spend`,
+  `current_budget`) plus `GET /api/billing/credits` for the balance, which
+  arrives as a *string* (`"8.74"`) and is clamped at zero. The member list is
+  walked page by page even without `--users`, because `team_lifetime_spend` is
+  its sum: the route pages by `next_page_id` and carries no total, so a partial
+  read is reported as unreadable rather than summed as if it were the team.
+  `spend_status` travels per page and is `live` unless the read was stale, and the
+  page carries **no observation time** (unlike the Enterprise budget routes), so
+  the credits block reports the status itself and has no `spend_observed_at` to
+  fill. `limit` is capped at 100 there (`Query(gt=0, le=100)`), so a larger
+  `--limit` is read as 100 and said, never sent as a page the server refuses.
+  Every route here has its own gate: a **403** is that gate and becomes a note,
+  while a **401** is the credential and propagates (exit 4) — a dead key must not
+  render as a table of dashes.
+
+**Two display-honesty rules, both forced by what the API sends.**
+
+1. No *allocation* on the hosted plane. `max_budget` there is `lifetime_spend +
+   current_budget` (19.9929 = 11.2565 + 8.7364), so a third figure only restates
+   the two and reads as a cap the spend is eating into. The block is `credits`
+   alone, and `lifetime spend` / `team_lifetime_spend` are `--json` only — the
+   user's call: the console does not tell every member what they have spent in
+   total, still less what the team has, and JSON is where the API already
+   exposes both. Do not "fix" this by putting either back in the table. The same
+   rule governs `--users` on that plane: a hosted member row is `USER` plus
+   `BALANCE` alone, never their lifetime spend, and
+   `test_budget_cloud_user_rows_never_print_a_lifetime_spend` fails if one comes
+   back. Enterprise rows keep `SPENT`/`LIMIT`/`LEFT`/`NOTE`, because those cycle
+   figures are what its own console shows.
+2. No *gateway* budget on the Enterprise plane. `team_max_budget` /
+   `applied_team_max_budget` are `cycle_start_spend + monthly_limit`
+   (`enterprise/server/services/org_budget_service.py:342`) — a lifetime cap that
+   climbs by one allowance every cycle, so a 200/month plan reads 200, then 300,
+   then 400. `Budget` does not keep those fields at all; only
+   `budget_policy_matches` survives, as a boolean note, because the disagreement
+   is worth knowing and the figures are not. A member row's `max_budget` is the
+   same number, so per-user rows print `monthly_limit` /
+   `effective_monthly_limit` and `current_spend` only.
+
+**The `available` line is the tighter of the two caps.** `min(me.left, org.left)`,
+the same figure the console's Your Budget page shows
+(`enterprise/frontend/.../your-budget.tsx:158-166`), with an over-cap side floored
+at zero so an overspent cap reads `$0.00` rather than a negative: the proxy
+enforces both caps, so when the organization's is the smaller one the spend stops
+before the caller's own limit does. It is printed only when **both** sides are
+known: the console falls back to the one it has (`remaining ?? orgRemaining`), but
+the smaller of one figure is not a `min`, so an exempt member or an uncapped
+organization prints no line rather than a number that reads as a comparison.
+Enterprise-only — a hosted workspace has one balance, not two caps — and it
+travels in `--json` as `available`, `null` when either side is unknown. The two
+blocks are separate reads of the proxy, so when their `spend_status` disagree the
+notes say so instead of printing two contradicting freshness notes.
+
+`Target.HAS_BUDGETS` gates the command — the agent server has no budget route, so
+a local host is a usage error — and only `--users` needs a role above member.
+There is deliberately no conversation list here: the console's "recent" usage is
+the last six conversations by `updated_at` with record-cost figures and no
+`deleted_at` filter, which `oh usage --by conversation --since mtd
+--include-deleted` answers better.
 
 **A cloud child link is only as good as its creator.** Cloud has two stores: the
 app server's SQL row (what `conv list`, the UI and `oh` read) and the agent

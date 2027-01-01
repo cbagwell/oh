@@ -7045,3 +7045,740 @@ def test_usage_help_names_the_deleted_source_and_the_role_it_needs():
     flat = " ".join(result.output.split())
     assert "--include-deleted" in flat
     assert "org admin or owner role" in flat
+
+
+# -- budget ---------------------------------------------------------------
+# The hosted plane sells credits and the Enterprise plane sets a monthly cap, so
+# one command renders two shapes. What it must never do is print the gateway's
+# own `team_max_budget` (a lifetime cap that climbs by `monthly_limit` every
+# cycle) or, on cloud, the allocation (which is spend plus balance).
+
+ME_PAYLOAD = {
+    "enabled": True,
+    "monthly_limit": 20.0,
+    "is_disabled": False,
+    "is_override": False,
+    "limit_updated_at": None,
+    "current_spend": 3.5,
+    "cycle_start_at": "2027-01-01T00:00:00Z",
+    "cycle_end_at": "2027-02-01T00:00:00Z",
+    "spend_status": "live",
+    "spend_observed_at": "2027-01-05T12:00:00Z",
+    "org_monthly_limit": 50.0,
+    "org_current_spend": 9.1,
+    "limit_reached_instructions": None,
+}
+
+ORG_PAYLOAD = {
+    "enabled": True,
+    "monthly_limit": 50.0,
+    "current_spend": 9.1,
+    "current_spend_percentage": 18.2,
+    "cycle_start_at": "2027-01-01T00:00:00Z",
+    "cycle_end_at": "2027-02-01T00:00:00Z",
+    "reset_day": 1,
+    "spend_status": "live",
+    "spend_observed_at": "2027-01-05T12:00:00Z",
+    "unmapped_spend": 0.0,
+    "unmapped_member_count": 0,
+    "reconciliation_state": "healthy",
+    "budget_policy_matches": True,
+    "default_user_monthly_limit": 5.0,
+    # The gateway's climbing lifetime cap: month three of a 200/month allowance.
+    "team_max_budget": 999.0,
+    "applied_team_max_budget": 999.0,
+    "desired_team_max_budget": 50.0,
+    "users": [],
+    "users_total": 0,
+    "users_page": 1,
+    "users_per_page": 1,
+}
+
+FINANCIAL_PAYLOAD = {
+    "items": [
+        {
+            "user_id": "u1",
+            "email": "me@example.com",
+            "account_type": "human",
+            "lifetime_spend": 11.25652981993599,
+            "current_budget": 8.73641583006401,
+            "max_budget": 19.99294565,
+        }
+    ],
+    "current_page": 1,
+    "per_page": 5,
+    "next_page_id": None,
+    "spend_status": "live",
+}
+
+
+class _BudgetTarget(_FakeTargetBase):
+    HAS_BUDGETS = True
+
+    def __init__(
+        self,
+        *,
+        budget=None,
+        org=None,
+        financial=None,
+        credits=None,
+        org_error=None,
+    ):
+        super().__init__()
+        self._budget = {"enabled": False} if budget is None else budget
+        self._org = org
+        self._financial = FINANCIAL_PAYLOAD if financial is None else financial
+        self._credits = credits
+        self._org_error = org_error
+        #: Every `member_financials` call, so a test can see the page size and how
+        #: many times a page was asked for.
+        self.member_calls: list[tuple[int, str | None, str | None]] = []
+        #: Every `org_budget` call, so a test can see the page the org route got.
+        self.org_calls: list[tuple[int, int]] = []
+
+    def me(self):
+        return {"id": "u1", "email": "me@example.com"}
+
+    def my_budget(self):
+        if isinstance(self._budget, Exception):
+            raise self._budget
+        return self._budget
+
+    def org_budget(self, *, users_page=1, users_per_page=1):
+        self.org_calls.append((users_page, users_per_page))
+        if self._org_error is not None:
+            raise self._org_error
+        return self._org
+
+    def member_financials(self, *, limit=10, page_id=None, email=None):
+        self.member_calls.append((limit, page_id, email))
+        if isinstance(self._financial, Exception):
+            raise self._financial
+        if isinstance(self._financial, list):
+            return self._financial[int(page_id or 0)]
+        return self._financial
+
+    def credits(self):
+        if isinstance(self._credits, Exception):
+            raise self._credits
+        return self._credits
+
+
+def test_budget_cloud_block_prints_the_credits_and_no_spend(monkeypatch):
+    _fake_target(monkeypatch, _BudgetTarget(credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    # One line, unpadded, with no spend beside it: the spend is --json only.
+    assert flat.startswith("cloud · LLM proxy credits $8.74 USD prepaid balance remaining")
+    assert "lifetime spend" not in flat
+    assert "11.25" not in flat
+
+
+def test_budget_cloud_never_prints_the_allocation(monkeypatch):
+    """`max_budget` is spend plus balance, so printing it would restate both."""
+    _fake_target(monkeypatch, _BudgetTarget(credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget", "--users"])
+
+    assert result.exit_code == 0, result.output
+    assert "19.99" not in result.output
+    assert "LIMIT" not in result.output
+    assert "me@example.com" in result.output
+
+
+def test_budget_cloud_user_rows_never_print_a_lifetime_spend(monkeypatch):
+    """A member row shows what is left to spend, never what has been spent.
+
+    The rule is only held if breaking it breaks this: the two lifetime figures are
+    deliberately odd numbers, so any reappearance in the table fails on the digits.
+    """
+    rows = {
+        "items": [
+            {
+                "user_id": "u1",
+                "email": "me@example.com",
+                "lifetime_spend": 11.2565,
+                "current_budget": 8.7364,
+            },
+            {
+                "user_id": "u2",
+                "email": "other@example.com",
+                "lifetime_spend": 4321.9876,
+                "current_budget": 0.0,
+            },
+        ],
+        "spend_status": "live",
+        "next_page_id": None,
+    }
+    _fake_target(monkeypatch, _BudgetTarget(financial=rows, credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget", "--users"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "BALANCE" in flat
+    assert "$8.74" in flat and "$0.00" in flat
+    for figure in ("11.25", "11.2565", "4321", "4,321"):
+        assert figure not in flat, figure
+    assert "SPENT" not in flat
+
+
+def test_budget_cloud_user_rows_keep_the_lifetime_spend_in_the_json(monkeypatch):
+    rows = {
+        "items": [
+            {
+                "user_id": "u1",
+                "email": "me@example.com",
+                "lifetime_spend": 11.2565,
+                "current_budget": 8.7364,
+            }
+        ],
+        "spend_status": "live",
+        "next_page_id": None,
+    }
+    _fake_target(monkeypatch, _BudgetTarget(financial=rows, credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget", "--users", "--json"])
+
+    assert result.exit_code == 0, result.output
+    users = json.loads(result.output)["users"]
+    assert users[0]["lifetime_spend"] == pytest.approx(11.2565)
+    assert users[0]["credits"] == pytest.approx(8.7364)
+
+
+def test_budget_enterprise_user_rows_still_show_the_cycle_spend(monkeypatch):
+    """The cycle figure is the console's own member table, so it stays."""
+    org = dict(ORG_PAYLOAD)
+    org["users"] = [
+        {
+            "user_id": "u1",
+            "user_email": "me@example.com",
+            "current_spend": 3.5,
+            "monthly_limit": 20.0,
+            "effective_monthly_limit": 20.0,
+            "is_disabled": False,
+            "is_override": False,
+        }
+    ]
+    _fake_target(monkeypatch, _BudgetTarget(budget=ME_PAYLOAD, org=org))
+
+    result = CliRunner().invoke(main, ["budget", "--users"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "SPENT" in flat and "LIMIT" in flat
+    assert "$3.50" in flat and "$20.00" in flat
+
+
+def test_budget_cloud_says_why_the_balance_is_not_the_billing_routes(monkeypatch):
+    from oh.targets import AuthRejected
+
+    _fake_target(
+        monkeypatch,
+        _BudgetTarget(credits=AuthRejected("credential rejected: billing is disabled", 403)),
+    )
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "$8.74 USD" in flat
+    assert "the credits route is not readable here" in flat
+
+
+def test_budget_enterprise_block_prints_the_cycle_the_cap_and_what_is_left(monkeypatch):
+    _fake_target(monkeypatch, _BudgetTarget(budget=ME_PAYLOAD, org=ORG_PAYLOAD))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert flat.startswith("cloud · budget · cycle 2027-01-01 00:00 → 2027-02-01 00:00")
+    assert "resets on day 1" in flat
+    assert "me spent $3.50 · limit $20.00 · left $16.50 · 18% of budget" in flat
+    assert "org spent $9.10 · limit $50.00 · left $40.90 · 18% of budget" in flat
+    # The gateway's climbing cap is in the payload and must not reach the screen.
+    assert "999" not in result.output
+
+
+def test_budget_enterprise_says_what_both_caps_leave_available(monkeypatch):
+    _fake_target(monkeypatch, _BudgetTarget(budget=ME_PAYLOAD, org=ORG_PAYLOAD))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    # My own cap binds here (16.50 against the organization's 40.90).
+    assert "available $16.50 what you can still spend" in flat
+    assert flat.index("org spent") < flat.index("available $16.50")
+
+
+def test_budget_enterprise_available_takes_the_organizations_cap_when_it_is_tighter(
+    monkeypatch,
+):
+    me = dict(ME_PAYLOAD, monthly_limit=100.0, current_spend=0.0)
+    org = dict(ORG_PAYLOAD, monthly_limit=50.0, current_spend=45.0)
+    _fake_target(monkeypatch, _BudgetTarget(budget=me, org=org))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "me spent $0.00 · limit $100.00 · left $100.00" in flat
+    assert "org spent $45.00 · limit $50.00 · left $5.00" in flat
+    # Spend stops at the organization's cap, not at my own.
+    assert "available $5.00" in flat
+
+
+def test_budget_enterprise_available_is_omitted_when_a_side_is_unknown(monkeypatch):
+    me = dict(ME_PAYLOAD, monthly_limit=None, org_monthly_limit=None)
+    _fake_target(monkeypatch, _BudgetTarget(budget=me, org=None))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    assert "available" not in result.output
+
+
+def test_budget_enterprise_available_floors_an_over_cap_side_at_zero(monkeypatch):
+    me = dict(ME_PAYLOAD, monthly_limit=5.0, current_spend=5.02)
+    org = dict(ORG_PAYLOAD, monthly_limit=50.0, current_spend=9.1)
+    _fake_target(monkeypatch, _BudgetTarget(budget=me, org=org))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "over by $0.02" in flat
+    # A negative remaining would otherwise become the smaller figure.
+    assert "available $0.00" in flat
+
+
+def test_budget_json_carries_available(monkeypatch):
+    _fake_target(monkeypatch, _BudgetTarget(budget=ME_PAYLOAD, org=ORG_PAYLOAD))
+
+    result = CliRunner().invoke(main, ["--json", "budget"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["available"] == 16.5
+
+
+def test_budget_enterprise_over_cap_says_over_by_rather_than_a_negative_left(monkeypatch):
+    me = dict(ME_PAYLOAD, monthly_limit=5.0, current_spend=5.02, org_monthly_limit=None)
+    org = dict(ORG_PAYLOAD, monthly_limit=None, current_spend=None, users_total=0)
+    _fake_target(monkeypatch, _BudgetTarget(budget=me, org=org))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "spent $5.02 · limit $5.00 · over by $0.02" in flat
+    assert "100.4% of budget, over cap" in flat
+    assert "left -" not in flat
+
+
+def test_budget_enterprise_prints_my_block_when_the_org_policy_is_refused(monkeypatch):
+    from oh.targets import AuthRejected
+
+    _fake_target(
+        monkeypatch,
+        _BudgetTarget(
+            budget=ME_PAYLOAD,
+            org_error=AuthRejected("credential rejected: needs edit_org_settings", 403),
+        ),
+    )
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "me spent $3.50 · limit $20.00 · left $16.50" in flat
+    # The org totals travel on `budgets/me`, so the org line survives the refusal.
+    assert "org spent $9.10 · limit $50.00" in flat
+    assert "reset day, unmapped spend and reconciliation are not shown" in flat
+
+
+def test_budget_enterprise_lists_members_with_their_effective_limit(monkeypatch):
+    me = dict(ME_PAYLOAD, is_override=True, limit_updated_at="2027-01-03T09:00:00Z")
+    org = dict(
+        ORG_PAYLOAD,
+        users=[
+            {
+                "user_id": "u1",
+                "user_email": "me@example.com",
+                "current_spend": 4.0,
+                "monthly_limit": 5.0,
+                "effective_monthly_limit": 40.0,
+                "is_override": True,
+            },
+            {
+                "user_id": "u2",
+                "user_email": "other@example.com",
+                "current_spend": 1.0,
+                "monthly_limit": 5.0,
+                "effective_monthly_limit": 5.0,
+            },
+        ],
+        users_total=2,
+    )
+    _fake_target(monkeypatch, _BudgetTarget(budget=me, org=org))
+
+    result = CliRunner().invoke(main, ["budget", "--users"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "USER SPENT LIMIT LEFT NOTE" in flat
+    assert "me@example.com $4.00 $40.00 $36.00 override" in flat
+    assert "other@example.com $1.00 $5.00 $4.00" in flat
+    assert "your limit is a per-user override" in flat
+    assert "not the organization default of $5.00" in flat
+
+
+def test_budget_json_carries_the_cloud_facts_under_their_own_names(monkeypatch):
+    _fake_target(monkeypatch, _BudgetTarget(credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["view"] == "credits"
+    assert payload["credits"]["lifetime_spend"] == pytest.approx(11.25652981993599)
+    assert payload["credits"]["credits"] == pytest.approx(8.74)
+    assert "limit" not in payload["credits"]
+    assert payload["me"] is None
+
+
+def test_budget_json_carries_the_personal_and_team_lifetime_spend(monkeypatch):
+    team = {
+        "items": [
+            {
+                "user_id": "u1",
+                "email": "me@example.com",
+                "lifetime_spend": 11.25652981993599,
+                "current_budget": 8.73641583006401,
+            },
+            {"user_id": "u2", "email": "other@example.com", "lifetime_spend": 4.0},
+            {"user_id": "u3", "email": "null@example.com", "lifetime_spend": None},
+        ],
+        "spend_status": "live",
+    }
+    _fake_target(monkeypatch, _BudgetTarget(financial=team, credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget", "--json"])
+
+    assert result.exit_code == 0, result.output
+    credits = json.loads(result.output)["credits"]
+    assert credits["lifetime_spend"] == pytest.approx(11.25652981993599)
+    # The team total adds the rows that reported a figure; a null row is not a zero.
+    assert credits["team_lifetime_spend"] == pytest.approx(15.25652981993599)
+    # Both stay out of the table.
+    flat = " ".join(CliRunner().invoke(main, ["budget"]).output.split())
+    assert "lifetime spend" not in flat
+    assert "15.25" not in flat
+
+
+def test_budget_cloud_team_spend_reads_every_page(monkeypatch):
+    """A page is not the team: the total must not be the first page's sum."""
+
+    class PagingTarget(_BudgetTarget):
+        def __init__(self):
+            super().__init__(credits=8.74)
+            self.pages: list[str | None] = []
+
+        def member_financials(self, *, limit=10, page_id=None, email=None):
+            self.pages.append(page_id)
+            if page_id is None:
+                return {
+                    "items": [{"user_id": "u1", "email": "me@example.com", "lifetime_spend": 2.0}],
+                    "spend_status": "live",
+                    "next_page_id": "1",
+                }
+            return {
+                "items": [{"user_id": "u2", "email": "other@example.com", "lifetime_spend": 3.0}],
+                "spend_status": "live",
+                "next_page_id": None,
+            }
+
+    target = PagingTarget()
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["budget", "--json"])
+
+    assert result.exit_code == 0, result.output
+    credits = json.loads(result.output)["credits"]
+    assert credits["lifetime_spend"] == pytest.approx(2.0)
+    assert credits["team_lifetime_spend"] == pytest.approx(5.0)
+    assert target.pages == [None, "1"]
+
+
+def test_budget_cloud_users_reads_the_first_page_once(monkeypatch):
+    """The table and the caller's own row come from one read of page one."""
+    target = _BudgetTarget(credits=8.74)
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["budget", "--users"])
+
+    assert result.exit_code == 0, result.output
+    assert target.member_calls == [(100, None, None)]
+    assert "me@example.com" in result.output
+
+
+def test_budget_cloud_team_total_gives_up_after_ten_pages(monkeypatch):
+    """Past the page cap the team total is unknown, and the caller's own figure is not.
+
+    The personal row is on page one, which was read: losing it with the team would
+    throw away a figure the proxy did report.
+    """
+    pages = [
+        {
+            "items": [
+                {
+                    "user_id": "u1" if index == 0 else f"u{index + 1}",
+                    "email": "me@example.com" if index == 0 else f"other{index}@example.com",
+                    "lifetime_spend": 2.0,
+                }
+            ],
+            "spend_status": "live",
+            "next_page_id": str(index + 1),
+        }
+        for index in range(12)
+    ]
+    target = _BudgetTarget(financial=pages, credits=8.74)
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["budget", "--json"])
+
+    assert result.exit_code == 0, result.output
+    credits = json.loads(result.output)["credits"]
+    assert credits["lifetime_spend"] == pytest.approx(2.0)
+    assert credits["team_lifetime_spend"] is None
+    assert len(target.member_calls) == 10
+    assert "more than 10 pages" in " ".join(result.output.split())
+
+
+def test_budget_cloud_without_json_does_not_walk_the_member_list(monkeypatch):
+    """The team total is `--json` only, so a table run must not pay for the walk."""
+    pages = [
+        {
+            "items": [{"user_id": "u1", "email": "me@example.com", "lifetime_spend": 2.0}],
+            "spend_status": "live",
+            "next_page_id": "1",
+        },
+        {"items": [{"user_id": "u2", "lifetime_spend": 3.0}], "next_page_id": None},
+    ]
+    target = _BudgetTarget(financial=pages, credits=8.74)
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    assert [call[1] for call in target.member_calls] == [None]
+    assert "5.00" not in result.output
+
+
+def test_budget_cloud_team_spend_is_unknown_when_the_list_is_unreadable(monkeypatch):
+    from oh.targets import AuthRejected
+
+    _fake_target(
+        monkeypatch,
+        _BudgetTarget(financial=AuthRejected("needs an admin or owner role", 403), credits=8.74),
+    )
+
+    result = CliRunner().invoke(main, ["budget", "--json"])
+
+    assert result.exit_code == 0, result.output
+    credits = json.loads(result.output)["credits"]
+    assert credits["lifetime_spend"] is None
+    assert credits["team_lifetime_spend"] is None
+    assert credits["credits"] == pytest.approx(8.74)
+
+
+def test_budget_help_says_the_spend_figures_are_json_only():
+    result = CliRunner().invoke(main, ["budget", "--help"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "`--json` only" in flat
+
+
+def test_budget_json_reports_the_cycle_block_and_never_the_gateway_cap(monkeypatch):
+    _fake_target(monkeypatch, _BudgetTarget(budget=ME_PAYLOAD, org=ORG_PAYLOAD))
+
+    result = CliRunner().invoke(main, ["budget", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["view"] == "budget"
+    assert payload["me"]["limit"] == pytest.approx(20.0)
+    assert payload["me"]["left"] == pytest.approx(16.5)
+    assert payload["org"]["reset_day"] == 1
+    assert "team_max_budget" not in json.dumps(payload)
+
+
+def test_budget_on_a_local_host_is_a_usage_error(monkeypatch):
+    _fake_target(monkeypatch, _FakeTargetBase(), kind="local")
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 2, result.output
+    flat = " ".join(result.output.split())
+    assert "cloud concept" in flat
+    assert "no budget route" in flat
+
+
+def test_budget_help_says_there_is_no_conversation_list():
+    result = CliRunner().invoke(main, ["budget", "--help"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "oh usage --by conversation --since mtd" in flat
+    assert "no conversation list" in flat
+
+
+def test_budget_says_when_the_spend_is_not_a_live_read(monkeypatch):
+    me = dict(ME_PAYLOAD, spend_status="stale")
+    _fake_target(monkeypatch, _BudgetTarget(budget=me, org=ORG_PAYLOAD))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "the spend is stale — the LLM proxy last reported it at" in flat
+    assert "2027-01-05 12:00" in flat
+
+
+def test_budget_says_an_unreadable_spend_is_unknown_rather_than_zero(monkeypatch):
+    me = dict(ME_PAYLOAD, spend_status="unavailable", current_spend=None)
+    _fake_target(monkeypatch, _BudgetTarget(budget=me, org=ORG_PAYLOAD))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "me spend unknown · limit $20.00" in flat
+    # No `left` and no share: neither can be computed from an unknown spend.
+    assert "0% of budget" not in flat
+    assert "the spend could not be read from the LLM proxy" in flat
+
+
+def test_budget_cloud_says_when_the_keys_own_row_is_missing(monkeypatch):
+    other = {
+        "items": [{"user_id": "u9", "email": "other@example.com", "lifetime_spend": 1.0}],
+        "spend_status": "live",
+    }
+    _fake_target(monkeypatch, _BudgetTarget(financial=other, credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "credits $8.74 USD" in flat
+    assert "lifetime spend" not in flat
+    assert "own row is not in the member financial list" in flat
+
+
+def test_budget_fails_when_the_credential_itself_is_rejected(monkeypatch):
+    """A dead key is exit 4, not a table of dashes a script would read as a budget."""
+    from oh.targets import AuthRejected
+
+    rejected = AuthRejected("credential rejected: invalid api key", 401)
+    _fake_target(monkeypatch, _BudgetTarget(budget=rejected, credits=rejected))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 4, result.output
+    assert "invalid api key" in result.output
+
+
+def test_budget_cloud_says_when_the_spend_read_is_stale(monkeypatch):
+    """The credits view carries no observation time, so the status itself must be said."""
+    stale = dict(FINANCIAL_PAYLOAD, spend_status="stale")
+    _fake_target(monkeypatch, _BudgetTarget(financial=stale, credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "credits $8.74 USD" in flat
+    assert "the LLM proxy's spend read is stale, so the JSON spend figures can lag" in flat
+
+
+def test_budget_cloud_says_when_the_spend_read_failed(monkeypatch):
+    failed = dict(FINANCIAL_PAYLOAD, spend_status="unavailable")
+    _fake_target(monkeypatch, _BudgetTarget(financial=failed, credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "the LLM proxy's spend read failed, so the JSON spend figures are unknown" in flat
+
+
+def test_budget_cloud_never_asks_the_member_route_for_a_page_it_refuses(monkeypatch):
+    """`/members/financial` caps `limit` at 100, so 200 is read as 100 and said."""
+
+    class Target(_BudgetTarget):
+        def __init__(self):
+            super().__init__(credits=8.74)
+            self.limits = []
+
+        def member_financials(self, *, limit=10, page_id=None, email=None):
+            self.limits.append(limit)
+            return super().member_financials(limit=limit, page_id=page_id, email=email)
+
+    target = Target()
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["budget", "--users", "--limit", "200"])
+
+    assert result.exit_code == 0, result.output
+    assert target.limits and all(limit <= 100 for limit in target.limits)
+    flat = " ".join(result.output.split())
+    assert "returns at most 100 rows per page, so --limit 200 was read as 100" in flat
+
+
+def test_budget_org_route_still_gets_the_full_page_size(monkeypatch):
+    """`/budgets` takes `users_per_page` up to 1000, so the clamp must not reach it."""
+    target = _BudgetTarget(budget=ME_PAYLOAD, org=ORG_PAYLOAD)
+    _fake_target(monkeypatch, target)
+
+    result = CliRunner().invoke(main, ["budget", "--users", "--limit", "200"])
+
+    assert result.exit_code == 0, result.output
+    assert target.org_calls == [(1, 200)]
+
+
+def test_budget_cloud_prints_no_available_line(monkeypatch):
+    """Credits are a balance, not a cap, so there is no second side to compare."""
+    _fake_target(monkeypatch, _BudgetTarget(credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    assert "available" not in " ".join(result.output.split())
+
+
+def test_budget_enterprise_prints_no_available_line_when_one_cap_is_unknown(monkeypatch):
+    me = dict(ME_PAYLOAD, org_monthly_limit=None, org_current_spend=None)
+    org = dict(ORG_PAYLOAD, monthly_limit=None, current_spend=None)
+    _fake_target(monkeypatch, _BudgetTarget(budget=me, org=org))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    assert "available" not in " ".join(result.output.split())
+
+
+def test_budget_enterprise_says_when_the_two_reads_disagree_about_freshness(monkeypatch):
+    org = dict(ORG_PAYLOAD, spend_status="stale")
+    _fake_target(monkeypatch, _BudgetTarget(budget=ME_PAYLOAD, org=org))
+
+    result = CliRunner().invoke(main, ["budget"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "which is stale where yours is live" in flat
