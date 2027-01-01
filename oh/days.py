@@ -20,7 +20,7 @@ invented arithmetic on data that already says when it happened.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from .usage import Tokens, Usage, merged_money, money_text, snapshot_totals
@@ -93,11 +93,12 @@ class Day:
     def ledger(self) -> Tokens:
         """This day as a `Tokens` whose `total` is the resolved figure.
 
-        The raw counters stay on `tokens` for the cache figures; this shape is for
-        anything that adds days together, where `Tokens.total`'s per-record
-        heuristic would misread a single cached turn.
+        The raw counters ride along, so `cache_read`/`cache_write` and the hit
+        rate stay readable; `resolved_input` is what stops `Tokens.total`'s
+        per-record heuristic from re-reading a single cached day as ACP-shaped
+        and counting the cache twice.
         """
-        return Tokens(prompt=self.input_tokens, completion=self.tokens.completion)
+        return replace(self.tokens, resolved_input=self.input_tokens)
 
     @property
     def cache_hit_rate(self) -> float | None:
@@ -123,9 +124,6 @@ class DaySeries:
     baseline_input: int = 0
     baseline_cost: dict[str, float] = field(default_factory=dict)
     snapshots: int = 0
-    #: True when the walk stopped at its event budget, so `baseline` also holds
-    #: the spend of the older snapshots that were not read.
-    truncated: bool = False
 
     @property
     def input_tokens(self) -> int:
@@ -148,7 +146,7 @@ class DaySeries:
     @property
     def baseline_ledger(self) -> Tokens:
         """The baseline as a `Tokens` whose `total` is the resolved figure."""
-        return Tokens(prompt=self.baseline_input, completion=self.baseline.completion)
+        return replace(self.baseline, resolved_input=self.baseline_input)
 
     @property
     def cost_by_currency(self) -> dict[str, float]:
@@ -231,7 +229,6 @@ def day_series(events: list[dict]) -> DaySeries:
         baseline_input=series.baseline_input,
         baseline_cost=series.baseline_cost,
         snapshots=series.snapshots,
-        truncated=series.truncated,
     )
     return series
 

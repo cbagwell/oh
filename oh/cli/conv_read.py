@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json as jsonlib
 import time
-from dataclasses import replace
 from datetime import datetime, timezone
 
 import click
@@ -1211,8 +1210,6 @@ def _print_days(series, top: int | None, record_total: int) -> list[str]:
     notes = []
     if top is not None and total_rows > len(rows):
         notes.append(f"showing {len(rows)} of {total_rows} rows — raise --top")
-    if series.truncated:
-        notes.append("the snapshot history was cut short; older spend is in the baseline row")
     if any(day.dated for day in series.days):
         notes.append(
             "the whole conversation is placed on its updated_at day: the events carry "
@@ -1319,8 +1316,10 @@ def conv_usage(
     with targets.target_for(resolved.host) as target:
         item = target.resolve_conversation(conversation)
         if group_by == "day" and item.usage:
-            events, _read, cut = target.stats_events(item.id)
-            series = replace(day_series(events), truncated=cut)
+            # `stats_events` is called without a budget here, so the walk always
+            # reaches the end: this view has no truncation to report.
+            events, _read, _cut = target.stats_events(item.id)
+            series = day_series(events)
             if not series.days:
                 # Nothing to difference (no snapshot, or only one): the whole
                 # conversation lands on the day it was last active, marked as an

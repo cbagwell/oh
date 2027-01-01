@@ -326,6 +326,25 @@ rather than silently ordering by zero. There is no `--since/--until` and no
 per-bucket event count: both would need data the tiers do not carry, so the flags
 are absent rather than approximate.
 
+**The day series differences cumulative snapshots, and the walk must ask for them
+newest first.** `oh/days.py` differences consecutive `stats` snapshots and files each
+delta on the later one's local day; the first retained snapshot is a baseline row, never
+a day. Both planes' event search defaults to `sort_order=TIMESTAMP` (ascending), so
+`Target.stats_events` names `TIMESTAMP_DESC` explicitly: asked plainly, a spent
+`--scan-events` budget keeps the *start* of the conversation and the newest days vanish
+— the reverse of what the truncation note promises, and invisible because the remaining
+answer still looks plausible. Page cursors are order-agnostic and `day_series` sorts, so
+the order only decides *which* events a cut keeps. A day row carries its raw counters
+(`Day.tokens`, so `cache_read`/`cache_write` and the hit rate are measured) plus a
+`resolved_input` (`Day.ledger`), because `Tokens.input_tokens`'s shape heuristic is
+defined on one ledger and misreads a single cached day; `Total.record` resolves each
+conversation before summing for the same reason, or a window mixing an ACP-shaped
+record with a LiteLLM-shaped one drops the ACP cache. `--by day` is the one view where
+the window is a *date* filter, so it prints the scope line the ungrouped view prints and
+clips day rows to `--since`/`--until`, saying what it hid in a note and in `--json`'s
+`outside_window`; `_day_notes`' coverage sentence counts only the rows and the baseline,
+so a conversation the budget never read is not claimed as covered.
+
 **`default` means two different things, and the verb keeps them apart.** A
 *bucket* named `default` is the LLM's own default usage id — the agent itself —
 so it prints as `default (agent)`. A *`model_name`* of `default` is the SDK's

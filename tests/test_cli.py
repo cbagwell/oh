@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -5889,11 +5889,33 @@ def _usage_target(
         def count_events(self, conversation_id, kind=None, body=None):
             return len(events_by_conversation.get(conversation_id, []))
 
-        def stats_events(self, conversation_id, max_events=None):
-            events = list(events_by_conversation.get(conversation_id, []))
-            if max_events is not None and len(events) > max_events:
-                return events[:max_events], max_events, True
-            return events, len(events), False
+        def events_page(
+            self,
+            conversation_id,
+            *,
+            limit=100,
+            kind=None,
+            source=None,
+            sort_order=None,
+            page_id=None,
+        ):
+            # Answer the way both planes do: ascending unless asked otherwise, so
+            # a walk that does not name an order gets the *oldest* page first. The
+            # cursor is a plain offset here; the real one is opaque and
+            # order-agnostic, which is why `stats_events` may ask for either.
+            seen.setdefault("orders", []).append(sort_order)
+            events = [
+                event
+                for event in events_by_conversation.get(conversation_id, [])
+                if kind is None or event.get("kind") == kind
+            ]
+            events.sort(
+                key=lambda event: event["timestamp"], reverse=sort_order == "TIMESTAMP_DESC"
+            )
+            start = int(page_id or 0)
+            page = events[start : start + limit]
+            nxt = str(start + limit) if start + limit < len(events) else None
+            return page, nxt
 
     fake = FakeTarget()
     fake.host.kind = kind
@@ -5981,8 +6003,12 @@ def test_usage_by_day_notes_are_a_block_under_a_blank_line(monkeypatch):
         _usage_record(ch * 32, buckets={"default": _usage_bucket("m", 2_000, 160)})
         for ch in ("a", "b", "c")
     ]
+    # Inside the default window, so the table is not clipped away: this test is
+    # about where the notes sit, and 80 events each is enough to spend a
+    # 100-event budget.
     series = [
-        (f"2026-11-{day:02d}T02:00:00+00:00", 25 * day, 2 * day, None) for day in range(1, 81)
+        (when, 25 * (index + 1), 2 * (index + 1), None)
+        for index, when in enumerate(_stamps(80, start=_recent(1), step=timedelta(minutes=10)))
     ]
     stats = {record.id: _day_events(*series) for record in records}
     _usage_target(monkeypatch, records, total=3, stats=stats)
@@ -5995,7 +6021,6 @@ def test_usage_by_day_notes_are_a_block_under_a_blank_line(monkeypatch):
         [
             "showing 100 of 240 state events",
             "not read at all",
-            "the day rows cover",
             "the window defaults to 7d",
         ],
     )
@@ -6600,15 +6625,23 @@ def test_conv_list_accepts_ytd_as_a_since(monkeypatch):
 
 
 def _day_events(*rows):
-    """`stats` events for a conversation, from (timestamp, prompt, completion, cost)."""
+    """`stats` events for a conversation.
+
+    Each row is `(timestamp, prompt, completion, cost[, cache_read[, cache_write]])`.
+    The cache counters are optional: most day tests are about the split and the
+    money, and a snapshot that omits them reads as zero.
+    """
     out = []
-    for when, prompt, completion, cost in rows:
-        bucket = {
-            "accumulated_token_usage": {
-                "prompt_tokens": prompt,
-                "completion_tokens": completion,
-            }
+    for when, prompt, completion, cost, *cache in rows:
+        usage = {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
         }
+        if len(cache) > 0:
+            usage["cache_read_tokens"] = cache[0]
+        if len(cache) > 1:
+            usage["cache_write_tokens"] = cache[1]
+        bucket = {"accumulated_token_usage": usage}
         if cost is not None:
             bucket["accumulated_cost"] = cost
             bucket["cost_by_currency"] = {"USD": cost}
@@ -6621,6 +6654,25 @@ def _day_events(*rows):
             }
         )
     return out
+
+
+def _stamps(count, *, start="2026-11-01T02:00:00+00:00", step=timedelta(days=1)):
+    """`count` timestamps from `start`, one day apart unless `step` says otherwise.
+
+    A fixture that spells dates as `2026-11-{day:02d}` for day 1..80 asks for
+    2026-11-31 and later: `day_series` drops an unparseable stamp, so the counts
+    a test asserts stop describing the events it built.
+    """
+    first = datetime.fromisoformat(start)
+    return [(first + step * index).isoformat() for index in range(count)]
+
+
+def _recent(days_ago: int) -> str:
+    """Local noon `days_ago` days back, as a timestamp inside the default window."""
+    noon = (datetime.now().astimezone() - timedelta(days=days_ago)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    return noon.isoformat()
 
 
 def _local_day(when: str) -> str:
@@ -6648,7 +6700,7 @@ def test_usage_by_day_splits_the_window_across_local_days(monkeypatch):
     }
     _usage_target(monkeypatch, [record], total=1, stats=stats)
 
-    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--since", "all"])
 
     assert result.exit_code == 0, result.output
     body = result.output.split("DAY", 1)[1]
@@ -6673,7 +6725,7 @@ def test_usage_by_day_json_carries_days_baseline_and_events(monkeypatch):
     }
     _usage_target(monkeypatch, [record], total=1, stats=stats)
 
-    result = CliRunner().invoke(main, ["usage", "--by", "day", "--json"])
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--since", "all", "--json"])
 
     payload = json.loads(result.output)
     assert payload["by"] == "day"
@@ -6722,25 +6774,41 @@ def test_usage_by_day_json_marks_a_dated_row(monkeypatch):
 
 
 def test_usage_by_day_stops_at_the_event_budget_and_says_so(monkeypatch):
+    """A spent budget keeps the *newest* days and leaves the older ones to the baseline."""
     records = [
         _usage_record(ch * 32, buckets={"default": _usage_bucket("m", 2_000, 160)})
         for ch in ("a", "b", "c")
     ]
-    series = [
-        (f"2026-11-{day:02d}T02:00:00+00:00", 25 * day, 2 * day, None) for day in range(1, 81)
-    ]
-    stats = {record.id: _day_events(*series) for record in records}
+    # 80 consecutive days each, and the three ranges do not overlap, so a day row
+    # can only come from one conversation and the cut is visible in the table.
+    stamps = _stamps(240)
+    ranges = {"a": stamps[:80], "b": stamps[80:160], "c": stamps[160:]}
+    stats = {
+        record.id: _day_events(
+            *[
+                (when, 25 * (index + 1), 2 * (index + 1), None)
+                for index, when in enumerate(ranges[record.id[0]])
+            ]
+        )
+        for record in records
+    }
     _usage_target(monkeypatch, records, total=3, stats=stats)
 
-    result = CliRunner().invoke(main, ["usage", "--by", "day", "--scan-events", "100"])
+    result = CliRunner().invoke(
+        main, ["usage", "--by", "day", "--scan-events", "100", "--since", "all"]
+    )
 
     assert result.exit_code == 0, result.output
-    # 100 of 240 events read: one conversation whole, one cut short, one not
-    # reached at all — and each of those is said out loud.
+    # 100 of 240 events read: "a" whole, "b" only its newest 20, "c" not reached.
     assert "showing 100 of 240 state events" in result.output
     assert "raise --scan-events for older days" in result.output
     assert "1 conversation not read at all" in result.output
     assert "over the event budget" in result.output
+    # The days the cut kept: "b"'s newest day is in, its oldest is out.
+    assert _local_day(ranges["b"][-1]) in result.output
+    assert _local_day(ranges["b"][0]) not in result.output
+    # "c" was never read, so it contributes no day at all.
+    assert _local_day(ranges["c"][-1]) not in result.output
 
 
 def test_usage_by_day_notes_a_record_that_disagrees_with_its_snapshots(monkeypatch):
@@ -6758,11 +6826,123 @@ def test_usage_by_day_notes_a_record_that_disagrees_with_its_snapshots(monkeypat
     }
     _usage_target(monkeypatch, [record], total=1, stats=stats)
 
-    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--since", "all"])
 
     assert result.exit_code == 0, result.output
     assert "the day rows cover" in result.output
     assert "a record can be ahead of, or behind, its snapshots" in result.output
+
+
+def test_usage_by_day_asks_the_walk_for_the_newest_state_events(monkeypatch):
+    """Both planes answer oldest-first unless asked, so the walk has to ask.
+
+    A cut that keeps the *oldest* events drops the newest days, which is the
+    reverse of what the truncation note tells the reader to expect.
+    """
+    record = _usage_record("a" * 32, buckets={"default": _usage_bucket("m", 2_000, 160)})
+    rows = [
+        (when, 25 * (index + 1), 2 * (index + 1), None) for index, when in enumerate(_stamps(240))
+    ]
+    seen = _usage_target(monkeypatch, [record], total=1, stats={record.id: _day_events(*rows)})
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--since", "all"])
+
+    assert result.exit_code == 0, result.output
+    # 240 events at 100 a page: three requests, every one naming the same order.
+    assert seen["orders"] == ["TIMESTAMP_DESC"] * 3
+
+
+def test_usage_by_day_json_carries_a_day_s_cache_counters(monkeypatch):
+    """A day row reports the cache it measured, not a structural zero."""
+    record = _usage_record("a" * 32, prompt=11_000, completion=1_100, cache_read=9_000)
+    stats = {
+        record.id: _day_events(
+            (_recent(2), 1_000, 100, None),
+            (_recent(1), 11_000, 1_100, None, 9_000, 500),
+        )
+    }
+    _usage_target(monkeypatch, [record], total=1, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--json"])
+
+    payload = json.loads(result.output)
+    group = {row["key"]: row for row in payload["groups"]}[_local_day(_recent(1))]
+    assert group["tokens"]["cache_read"] == 9_000
+    assert group["tokens"]["cache_write"] == 500
+    assert group["tokens"]["total"] == 11_000
+    assert group["cache_hit_rate"] == pytest.approx(0.9)
+    # The window total and the day rows now agree about the cache: each carries
+    # the counters it measured, and a rate computed from them.
+    assert payload["usage"]["tokens"]["cache_read"] == 9_000
+    assert payload["usage"]["cache_hit_rate"] == pytest.approx(9_000 / 11_000)
+
+
+def test_usage_by_day_coverage_excludes_the_conversations_it_never_read(monkeypatch):
+    """The coverage note is about the rows, so an unread conversation is not in it."""
+    read = _usage_record("a" * 32, buckets={"default": _usage_bucket("m", 5_000, 500)})
+    unread = _usage_record("b" * 32, buckets={"default": _usage_bucket("m", 100_000, 0)})
+    rows = [
+        (when, 25 * (index + 1), 2 * (index + 1), None)
+        for index, when in enumerate(_stamps(120, start=_recent(3), step=timedelta(minutes=10)))
+    ]
+    _usage_target(
+        monkeypatch,
+        [read, unread],
+        total=2,
+        stats={read.id: _day_events(*rows)},
+    )
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day", "--scan-events", "100"])
+
+    assert result.exit_code == 0, result.output
+    assert "1 conversation not read at all" in result.output
+    # The rows plus the baseline are 3.24K; the record claims 5.5K. The unread
+    # conversation's 100K belongs to neither side of the sentence.
+    assert "the day rows cover 3.24K of the 5.5K the read conversations report" in result.output
+
+
+def test_usage_by_day_names_the_window_above_the_table(monkeypatch):
+    """`--by day` is the one view where the window is a date filter: name it."""
+    record = _usage_record("a" * 32, buckets={"default": _usage_bucket("m", 2_000, 160)})
+    stats = {record.id: _day_events((_recent(2), 1_000, 100, None), (_recent(1), 2_000, 160, None))}
+    _usage_target(monkeypatch, [record], total=1, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "1 conversation · last 7d" in flat
+    assert flat.index("last 7d") < flat.index("DAY")
+
+
+def test_usage_by_day_hides_the_rows_outside_the_window(monkeypatch):
+    """A day outside `--since` is not shown, and the table says it left one out."""
+    record = _usage_record("a" * 32, buckets={"default": _usage_bucket("m", 3_000, 300)})
+    old = _recent(100)
+    stats = {
+        record.id: _day_events(
+            (_recent(101), 1_000, 100, None),
+            (old, 1_500, 150, None),
+            (_recent(2), 2_000, 200, None),
+            (_recent(1), 3_000, 300, None),
+        )
+    }
+    _usage_target(monkeypatch, [record], total=1, stats=stats)
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+    assert result.exit_code == 0, result.output
+    assert _local_day(old) not in result.output
+    assert "1 day row outside the window (550 tok" in " ".join(result.output.split())
+
+    payload = json.loads(CliRunner().invoke(main, ["usage", "--by", "day", "--json"]).output)
+    assert payload["outside_window"]["days"] == 1
+    assert payload["outside_window"]["tokens"]["total"] == 550
+    assert _local_day(old) not in {row["key"] for row in payload["groups"]}
+
+    # `--since all` asks for the whole history, so the row comes back.
+    whole = CliRunner().invoke(main, ["usage", "--by", "day", "--since", "all"])
+    assert _local_day(old) in whole.output
+    assert "outside the window" not in whole.output
 
 
 def test_usage_defaults_to_seven_days(monkeypatch):
@@ -7028,7 +7208,9 @@ def test_usage_include_deleted_names_the_flag_above_a_day_table(monkeypatch):
         deleted=[_usage_record("b" * 32)],
     )
 
-    result = CliRunner().invoke(main, ["usage", "--include-deleted", "--by", "day"])
+    result = CliRunner().invoke(
+        main, ["usage", "--include-deleted", "--by", "day", "--since", "all"]
+    )
 
     assert result.exit_code == 0, result.output
     flat = " ".join(result.output.split())

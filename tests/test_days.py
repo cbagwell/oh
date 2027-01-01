@@ -158,13 +158,6 @@ def test_days_are_sorted_newest_first():
     assert [day.date for day in series.days] == ["2026-11-11", "2026-11-10"]
 
 
-def test_the_series_carries_a_truncation_flag_for_the_caller():
-    series = days.day_series([_event(_local(10), 1_000)])
-    from dataclasses import replace
-
-    assert replace(series, truncated=True).truncated is True
-
-
 def test_utc_timestamps_are_rendered_in_local_days():
     """A UTC instant near midnight is the previous or next local date."""
     when = datetime(2026, 11, 11, 3, 0, tzinfo=timezone.utc)

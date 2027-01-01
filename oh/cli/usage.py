@@ -249,6 +249,10 @@ class DayFold:
     baseline: Total = field(default_factory=Total)
     #: Conversations the event budget never reached.
     not_split: Total = field(default_factory=Total)
+    #: Day rows outside `--since`/`--until`, kept out of the table and said aloud.
+    #: `conversations` on this one counts rows, not conversations.
+    outside: Total = field(default_factory=Total)
+    outside_days: int = 0
     reasons: list[str] = field(default_factory=list)
     #: Days holding at least one whole-conversation (dated) attribution.
     dated_days: set[str] = field(default_factory=set)
@@ -259,7 +263,14 @@ class DayFold:
     truncated: bool = False
 
 
-def _fold_days(target: targets.Target, records: list[targets.Conversation], budget: int) -> DayFold:
+def _fold_days(
+    target: targets.Target,
+    records: list[targets.Conversation],
+    budget: int,
+    *,
+    since: str | None = None,
+    until: str | None = None,
+) -> DayFold:
     """Fold the window into one row per local day, walking each conversation's snapshots.
 
     Every conversation is walked, whatever its record looks like: the cloud plane's
@@ -268,6 +279,11 @@ def _fold_days(target: targets.Target, records: list[targets.Conversation], budg
     conversation has nothing to difference — no snapshots, or only one — its whole
     total is dated by `updated_at` and marked, rather than left out. Only a
     conversation the event budget never reached is `not_split`.
+
+    `--by day` is the one view where the window is read as a *date* filter, so day
+    rows outside `[since, until]` (local dates) are held in `outside` rather than
+    printed: the window selects the conversations, and a conversation can carry
+    days from before it. The baseline row is not a date and is never clipped.
     """
     folded = DayFold()
     remaining = budget
@@ -299,6 +315,10 @@ def _fold_days(target: targets.Target, records: list[targets.Conversation], budg
                 folded.reasons.append("no_date")
             continue
         for day in series.days:
+            if (since and day.date < since) or (until and day.date > until):
+                folded.outside = folded.outside.part(day.ledger, day.cost_by_currency)
+                folded.outside_days += 1
+                continue
             folded.groups[day.date] = folded.groups.get(day.date, Total()).part(
                 day.ledger, day.cost_by_currency
             )
@@ -365,10 +385,27 @@ def _day_notes(folded: DayFold, window_total: int) -> list[str]:
             f"({why}): {abbr(folded.not_split.tokens.total)} tok · {money}"
         )
     covered = sum(group.tokens.total for group in folded.groups.values())
-    covered += folded.baseline.tokens.total + folded.not_split.tokens.total
-    if window_total and covered != window_total:
+    covered += folded.outside.tokens.total + folded.baseline.tokens.total
+    if folded.outside_days:
+        money = folded.outside.money() or "unpriced"
         notes.append(
-            f"the day rows cover {abbr(covered)} of the window's {abbr(window_total)} — "
+            f"{folded.outside_days} day row"
+            f"{'' if folded.outside_days == 1 else 's'} outside the window "
+            f"({abbr(folded.outside.tokens.total)} tok · {money}) — not shown"
+        )
+    # `not_split` is deliberately left out of `covered`: those conversations were
+    # never read, so no day row can cover them, and the note above already says
+    # what they hold. Counting them here claimed 508.41M covered against 7.96M of
+    # rows, then blamed the gap on the snapshots.
+    reference = window_total - folded.not_split.tokens.total
+    if window_total and covered != reference:
+        reference_label = (
+            f"the {abbr(reference)} the read conversations report"
+            if folded.not_split.conversations
+            else f"the window's {abbr(reference)}"
+        )
+        notes.append(
+            f"the day rows cover {abbr(covered)} of {reference_label} — "
             "a record can be ahead of, or behind, its snapshots"
         )
     return notes
@@ -528,7 +565,17 @@ def usage(
         window = Total()
         for item in records:
             window = window.record(item.usage)
-        days_fold = _fold_days(target, records, scan_events) if group_by == "day" else None
+        days_fold = (
+            _fold_days(
+                target,
+                records,
+                scan_events,
+                since=filters.since.astimezone().date().isoformat() if filters.since else None,
+                until=filters.until.astimezone().date().isoformat() if filters.until else None,
+            )
+            if group_by == "day"
+            else None
+        )
         folded = _fold(records, group_by) if group_by and group_by != "day" else Folded()
         kinds = _fold(records, "kind").groups if not group_by else {}
         truncated = total is not None and total > len(records)
@@ -588,6 +635,14 @@ def usage(
                 if days_fold.baseline.tokens.spent or days_fold.baseline.cost_by_currency
                 else None
             )
+            if days_fold.outside_days:
+                # The rows the table clips, in the same shape as a group, so a
+                # script can see the spend the window excluded instead of losing it.
+                payload["outside_window"] = {
+                    "days": days_fold.outside_days,
+                    "tokens": tokens_json(days_fold.outside.tokens),
+                    **cost_json(days_fold.outside.cost_by_currency),
+                }
             if days_fold.not_split.conversations:
                 payload["not_split"] = {
                     "conversations": days_fold.not_split.conversations,
@@ -622,10 +677,12 @@ def usage(
         ui.warn("no conversations in this window")
         return
     notes: list[str] = []
-    if group_by and include_deleted:
+    if group_by and (include_deleted or group_by == "day"):
         # A grouped view prints no summary line, so the scope is named once above
         # the table: a total that includes deleted conversations is a different
-        # number, and the flag has to be visible where the numbers are.
+        # number, and the flag has to be visible where the numbers are. `--by day`
+        # names it always: it is the one grouped view where the window is a date
+        # filter on the rows, so "last 7d" has to be stated above the days.
         ui.console.print(
             _scope_line(
                 target,
