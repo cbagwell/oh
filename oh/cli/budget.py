@@ -27,6 +27,7 @@ from .common import (
     load_resolved,
     main,
     short_time,
+    truncate,
 )
 
 #: Label column of the credits block: `credits` fits in the same width as the
@@ -452,26 +453,33 @@ def _member_rows(members: list[Member]) -> None:
         ui.console.print("[dim]  no member rows reported[/]")
         return
     cycle = any(member.basis != "lifetime" for member in members)
-    label_width = min(max(len(member.label) for member in members), _LABEL_MAX)
+    if cycle:
+        cols = [
+            ui.Col("USER"),
+            ui.Col("SPENT", width=9, justify="right"),
+            ui.Col("LIMIT", width=9, justify="right"),
+            ui.Col("LEFT", width=9, justify="right"),
+            ui.Col("NOTE", width=10),
+        ]
+    else:
+        cols = [ui.Col("USER"), ui.Col("BALANCE", width=9, justify="right")]
+    # USER is the only flexible column, so it takes what the figures leave: a
+    # narrow terminal has to cut an address, never a digit of the money beside it,
+    # because the ellipsis of a cut figure lands exactly where the aligned digits
+    # belong. `ui.budget` also pays the padding, which is what keeps rich from
+    # shrinking — and so ellipsising — a fixed-width column.
+    label_width = min(max(len(member.label) for member in members), _LABEL_MAX, ui.budget(cols))
+    cols[0] = ui.Col("USER", width=label_width)
     rows = []
-    if not cycle:
-        cols = [ui.Col("USER", width=label_width), ui.Col("BALANCE", width=9)]
-        for member in members:
-            rows.append([member.label, money(member.left)])
-        ui.table(cols, rows)
-        return
-    cols = [
-        ui.Col("USER", width=label_width),
-        ui.Col("SPENT", width=9),
-        ui.Col("LIMIT", width=9),
-        ui.Col("LEFT", width=9),
-        ui.Col("NOTE", width=10),
-    ]
     for member in members:
+        label = truncate(member.label, label_width)
+        if not cycle:
+            rows.append([label, money(member.left)])
+            continue
         cap = member.effective_limit if member.effective_limit is not None else member.limit
         rows.append(
             [
-                member.label,
+                label,
                 money(member.spent),
                 money(cap),
                 money(member.left),

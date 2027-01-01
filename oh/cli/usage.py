@@ -195,7 +195,10 @@ def _table(
         cols = [ui.Col("ID", width=8), ui.Col("TITLE")]
         if wide or width >= 92:
             cols.append(ui.Col("MODEL", width=24))
-        cols += [ui.Col("TOKENS", width=8), ui.Col("COST", width=14)]
+        cols += [
+            ui.Col("TOKENS", width=8, justify="right"),
+            ui.Col("COST", width=14, justify="right"),
+        ]
         if wide:
             cols.append(ui.Col("UPDATED", width=16))
         budget = ui.budget(cols)
@@ -217,12 +220,16 @@ def _table(
         return
 
     head = "MODEL" if by == "model" else "KIND"
-    cols = [ui.Col(head), ui.Col("CONV", width=5), ui.Col("TOKENS", width=9)]
+    cols = [
+        ui.Col(head),
+        ui.Col("CONV", width=5, justify="right"),
+        ui.Col("TOKENS", width=9, justify="right"),
+    ]
     if wide or width >= 100:
-        cols.append(ui.Col("CACHE", width=6))
-    cols.append(ui.Col("COST", width=14))
+        cols.append(ui.Col("CACHE", width=6, justify="right"))
+    cols.append(ui.Col("COST", width=14, justify="right"))
     if wide:
-        cols.append(ui.Col("SHARE", width=6))
+        cols.append(ui.Col("SHARE", width=6, justify="right"))
     name_width = ui.budget(cols)
     total_tokens = sum(group.tokens.total for group in groups.values()) or 1
     rows = []
@@ -340,10 +347,10 @@ def _table_days(folded: DayFold) -> None:
     label_width = max(len(label) for label, _ in rows)
     cols = [
         ui.Col("DAY", width=label_width),
-        ui.Col("CONV", width=5),
-        ui.Col("TOKENS", width=9),
-        ui.Col("SHARE", width=6),
-        ui.Col("COST", width=14),
+        ui.Col("CONV", width=5, justify="right"),
+        ui.Col("TOKENS", width=9, justify="right"),
+        ui.Col("SHARE", width=6, justify="right"),
+        ui.Col("COST", width=14, justify="right"),
     ]
     rendered = []
     for label, group in rows:

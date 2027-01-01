@@ -716,6 +716,13 @@ breakage red, settled states and timestamps grey. Reach for `ui.status_style`,
 `ui.ID_STYLE` or `ui.META_STYLE` instead of literal styles, and
 give a table a styled cell as `(text, style)` or `ui.cell(text, style)`.
 
+**Numbers in tables.** A column of numbers is `ui.Col(..., justify="right")`, so
+its last digits line up under a header that follows it; text, ids and timestamps
+stay left. Alignment is the whole of the rule: values keep the formatting their
+own command gives them (`-` for an unpriced row, `<$0.0001` for a fraction of a
+cent, the `K`/`M` suffixes), because padding to a common precision would invent
+digits, and because right-alignment lines up decimals in any locale.
+
 **Tests.** Offline and deterministic. Point a command at a fake with
 `_fake_target(monkeypatch, target)` in `tests/test_cli.py`: it patches every
 `oh.cli` module, discovering them rather than listing them, so moving a command

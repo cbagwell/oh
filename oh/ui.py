@@ -146,10 +146,17 @@ def escape(text: object) -> str:
 
 @dataclass(frozen=True)
 class Col:
-    """A table column. `width` pins it; omit it for the flexible column."""
+    """A table column. `width` pins it; omit it for the flexible column.
+
+    `justify="right"` is for a column of numbers, so their last digits line up:
+    the header follows the column. Values are formatted as they were, never
+    padded to a common precision, so `-` and `<$0.0001` keep their meaning and a
+    decimal-comma locale still lines up.
+    """
 
     header: str
     width: int | None = None
+    justify: str = "left"
 
 
 # A cell is plain text (escaped, so server markup is inert), `(text, style)`, or
@@ -196,6 +203,7 @@ def table(
             no_wrap=True,
             overflow="ellipsis",
             width=col.width,
+            justify=col.justify,
         )
     for row in rows:
         grid.add_row(*[_cell(cell) for cell in row])
