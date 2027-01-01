@@ -1687,6 +1687,29 @@ def test_total_sums_records_and_counts_what_it_could_not_price():
     assert total.money() == "$0.5000 USD"
 
 
+def test_total_resolves_each_record_before_summing():
+    """A mixed window totals its records, not its counters.
+
+    `Tokens.input_tokens` decides LiteLLM-vs-ACP shape per ledger. Applied to the
+    *sum* of an ACP record (cached input booked outside `prompt`) and a LiteLLM one
+    (cached input inside it), the ACP record's cache is dropped: 610 + 10,010 was
+    reported as 10,020. The `--by conversation` rows are one-member totals, so the
+    window total has to agree with them.
+    """
+    acp = usage.Usage(tokens=usage.Tokens(prompt=100, completion=10, cache_read=500))
+    litellm = usage.Usage(tokens=usage.Tokens(prompt=10_000, completion=10, cache_read=5_000))
+
+    window = usage.Total().record(acp).record(litellm)
+
+    assert window.tokens.total == acp.tokens.total + litellm.tokens.total
+    assert window.tokens.total == 10_620
+    # The raw counters still sum, so a `--json` reader sees the real buckets.
+    assert window.tokens.cache_read == 5_500
+    # And each row on its own is unchanged.
+    assert usage.Total().record(acp).tokens.total == 610
+    assert usage.Total().record(litellm).tokens.total == 10_010
+
+
 def test_total_never_adds_unlike_currencies():
     dollars = usage.usage_of(_cloud(split={"USD": 1.0}, prompt=10))
     euros = usage.usage_of(_cloud(split={"EUR": 2.0}, prompt=20))

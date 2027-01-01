@@ -379,9 +379,14 @@ class Target:
         `stats` is one `key` of `ConversationStateUpdateEvent`, so the API can
         filter the event kind but not the key: every state update is read and the
         rest discarded. Returns `(snapshots, state events read, cut short)`, where
-        the last is True when `max_events` stopped the walk before the end — the
-        pages come newest first, so a cut keeps the recent snapshots and leaves
-        the older spend in the first snapshot's baseline.
+        the last is True when `max_events` stopped the walk before the end.
+
+        The walk asks for `TIMESTAMP_DESC`, which both planes default away from:
+        asked plainly they answer oldest first, and a cut would then keep the
+        *start* of the conversation and drop the recent spend. Newest first, a cut
+        keeps the recent snapshots and leaves the older spend in the first
+        snapshot's baseline — which is what every caller's note promises. Page
+        cursors are order-agnostic, and `day_series` sorts what it gets.
         """
         snapshots: list[dict] = []
         page_id: str | None = None
@@ -392,6 +397,7 @@ class Target:
                 conversation_id,
                 kind="ConversationStateUpdateEvent",
                 limit=want,
+                sort_order="TIMESTAMP_DESC",
                 page_id=page_id,
             )
             if not items:

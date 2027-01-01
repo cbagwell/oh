@@ -78,6 +78,10 @@ class Tokens:
     cache_read: int = 0
     cache_write: int = 0
     reasoning: int = 0
+    #: The input figure a caller resolved for this ledger, when the per-record
+    #: heuristic would misread it: a single cached day, or the sum of several
+    #: records of different shapes. `None` means "let `input_tokens` decide".
+    resolved_input: int | None = None
 
     def __add__(self, other: Tokens) -> Tokens:
         return Tokens(
@@ -86,6 +90,15 @@ class Tokens:
             cache_read=self.cache_read + other.cache_read,
             cache_write=self.cache_write + other.cache_write,
             reasoning=self.reasoning + other.reasoning,
+            # Two unresolved ledgers stay unresolved, so a sum of cumulative
+            # snapshots is still read by the heuristic. As soon as either side
+            # carries a resolved figure, both are resolved — otherwise the
+            # resolved half would be re-guessed from the summed counters.
+            resolved_input=(
+                None
+                if self.resolved_input is None and other.resolved_input is None
+                else self.input_tokens + other.input_tokens
+            ),
         )
 
     @property
@@ -105,8 +118,12 @@ class Tokens:
         The guard is `cache_read > prompt or cache_write > prompt` — the same
         test `cache_hit_rate` has always used. It is a heuristic on a record that
         carries no agent kind: an ACP turn whose cached buckets are both smaller
-        than its fresh input reads as LiteLLM-shaped and is under-reported.
+        than its fresh input reads as LiteLLM-shaped and is under-reported. A
+        caller that knows better — one record's own figure, or a day's resolved
+        delta — passes `resolved_input` and this property uses it.
         """
+        if self.resolved_input is not None:
+            return self.resolved_input
         if self.cache_read > self.prompt or self.cache_write > self.prompt:
             return self.prompt + self.cache_read + self.cache_write
         return self.prompt
@@ -634,12 +651,20 @@ class Total:
     without_usage: int = 0
 
     def record(self, usage: Usage | None) -> Total:
-        """Add one conversation's usage; `None` is a record with no metrics."""
+        """Add one conversation's usage; `None` is a record with no metrics.
+
+        Each record's input is resolved on its own before the sum: the shape
+        heuristic is defined per ledger, so letting it decide on the aggregate
+        would read a window that mixes an ACP record with a LiteLLM one entirely
+        as the larger shape and drop the other's cached input. Resolving per
+        record also keeps this total equal to the sum of the `--by conversation`
+        rows, which are one-member `Total`s.
+        """
         if usage is None:
             return replace(self, without_usage=self.without_usage + 1)
         found = replace(
             self,
-            tokens=self.tokens + usage.tokens,
+            tokens=self.tokens + replace(usage.tokens, resolved_input=usage.tokens.input_tokens),
             cost_by_currency=merged_money(self.cost_by_currency, usage.cost_by_currency),
             conversations=self.conversations + 1,
         )
