@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .base import Target
+from .budget import number
 from .errors import AuthRejected, InvalidArgument, NotFound, NotReady, TargetError
 from .models import (
     Conversation,
@@ -46,6 +47,7 @@ class CloudTarget(Target):
     HAS_REPOS = True
     COUNTS_SUB_CONVERSATIONS = False
     HAS_DELETED = True
+    HAS_BUDGETS = True
     COUNT_PATH = "/api/v1/app-conversations/count"
     SERVER_FILTERS = frozenset({"title_contains", "tags", "since", "until"})
 
@@ -680,6 +682,53 @@ class CloudTarget(Target):
 
     def delete_api_key(self, key_id: int | str) -> None:
         self._request("DELETE", f"/api/keys/{key_id}")
+
+    # -- budgets and credits ---------------------------------------------
+    #: All three read LiteLLM's ledger through the organization the key belongs
+    #: to, so they survive a conversation's deletion and cannot be windowed by
+    #: conversation or day. `/budgets` needs `edit_org_settings` (admin/owner);
+    #: `/budgets/me` and the financial list have their own gates.
+    def my_budget(self) -> dict:
+        """`/budgets/me`: the caller's own cycle-to-date budget, and the org totals.
+
+        `enabled: false` (with every figure null) is a normal answer — a personal
+        workspace, or an organization that has not configured budgets — not an
+        error.
+        """
+        payload = self._get(f"/api/organizations/{self.org_id()}/budgets/me").json()
+        return payload if isinstance(payload, dict) else {}
+
+    def org_budget(self, *, users_page: int = 1, users_per_page: int = 1) -> dict:
+        """`/budgets`: the organization's policy, its spend, and a page of members."""
+        params = {"users_page": users_page, "users_per_page": users_per_page}
+        payload = self._get(f"/api/organizations/{self.org_id()}/budgets", params).json()
+        return payload if isinstance(payload, dict) else {}
+
+    def member_financials(
+        self, *, limit: int = 10, page_id: str | None = None, email: str | None = None
+    ) -> dict:
+        """`/members/financial`: lifetime spend and remaining budget per member.
+
+        A row's figures are null when the LiteLLM read had no entry for that
+        member — a spend never observed is not reported as zero — so callers must
+        not read a null as `$0`.
+        """
+        params: dict = {"limit": limit}
+        if page_id:
+            params["page_id"] = page_id
+        if email:
+            params["email"] = email
+        payload = self._get(f"/api/organizations/{self.org_id()}/members/financial", params).json()
+        return payload if isinstance(payload, dict) else {}
+
+    def credits(self) -> float | None:
+        """`/billing/credits`: what is left of the allocation, or None when unknown.
+
+        The route sends its amount as a string (`"8.74"`) and clamps it at zero,
+        so a spent-over-cap account reads as no credits rather than a negative.
+        """
+        payload = self._get("/api/billing/credits").json()
+        return number(payload.get("credits")) if isinstance(payload, dict) else None
 
     # -- LLM keys (BYOR) -------------------------------------------------
     def llm_byor_permitted(self) -> bool:
