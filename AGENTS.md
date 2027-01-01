@@ -71,6 +71,8 @@ Commands, in `oh/cli/`:
   `dev.py` — the other commands and groups
 - `usage.py` — `oh usage`: a window of conversations summed with `oh/usage.py`'s
   arithmetic, one page walk of the records `conv list` already fetches
+  (`--include-deleted` walks the organization list instead, the only route that
+  still returns a deleted row)
 
 Data, in `oh/`:
 
@@ -375,6 +377,37 @@ only do that where the plane reports child ids on the row (the agent server
 does, a cloud search row does not), and stays quiet rather than guessing.
 Id resolution passes `with_children=True` on purpose, so a child's short id
 resolves on a plane that hides children from a plain search.
+
+**A deleted conversation keeps its row, and one route still lists it.** Cloud
+delete is a soft delete: the row keeps `deleted_at`, its totals and its events,
+and only the read paths filter it out — `/api/v1/app-conversations/search`,
+`?ids=` and `/count` all drop it, so `conv list`, `conv find` and `conv usage`
+cannot see one, and their totals understate what was spent (measured on a host
+with six deletions: 8 rows listed, 14 in the organization list). `GET
+/api/organizations/{org_id}/conversations?page=&per_page=&include_sub_conversations=true`
+returns them, and is the one cloud route that does; it needs the
+`view_org_conversations` permission (org admin or owner, and `/users/me` reports
+it, so refuse before asking), pages with `page`/`per_page` plus `total_items`
+and `total_pages`, and takes `search` (title) but **no date filter**, so a window
+runs client-side. Its rows carry the same `accumulated_cost`/`prompt_tokens`/
+`completion_tokens`/`cache_read_tokens` totals the app server's `metrics`
+snapshot does — verified equal on the same conversation — so `CloudTarget._org_map`
+re-shapes them into `metrics` and `usage_of` reads them unchanged. Three
+differences: ids arrive **dashed** (normalise, or `--by conversation` disagrees
+with `conv list`), there is no `parent_conversation_id` (so `children`/`parent_id`
+are dropped from the filter rather than emptied by it, and the tree is asked for
+with `include_sub_conversations=true`), and there are no per-bucket stats, so a
+`--by kind` row is one bucket. `Target.HAS_DELETED` gates the flag, `oh usage
+--include-deleted` is the only user of it, and its `deleted_source` guard
+compares the route's `total_items` with a **whole-host** `/count` — no window, no
+archived partition, sub-conversations included — because the organization list
+reports the whole list and takes no date filter, so a windowed count is a
+different population and would either miss a short list or invent one. Fewer rows
+there than the host counts means the route is not the superset this assumes, so
+say so rather than quietly reporting a total. The same list has no archived
+partition and reports no sandbox state for a deleted row, so `--archived` /
+`--active` with `--include-deleted` is a usage error rather than a silent no-op
+(`--active` would keep every deleted row while reading as a filter).
 
 **A cloud child link is only as good as its creator.** Cloud has two stores: the
 app server's SQL row (what `conv list`, the UI and `oh` read) and the agent

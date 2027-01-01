@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .base import Target
-from .errors import InvalidArgument, NotFound, NotReady, TargetError
+from .errors import AuthRejected, InvalidArgument, NotFound, NotReady, TargetError
 from .models import (
     Conversation,
     Filters,
     LifecycleOutcome,
     MessageMatches,
     StartResult,
+    _newest_first,
     event_text,
     is_archived,
 )
@@ -43,8 +45,16 @@ class CloudTarget(Target):
     HAS_SANDBOXES = True
     HAS_REPOS = True
     COUNTS_SUB_CONVERSATIONS = False
+    HAS_DELETED = True
     COUNT_PATH = "/api/v1/app-conversations/count"
     SERVER_FILTERS = frozenset({"title_contains", "tags", "since", "until"})
+
+    #: The permission the organization conversation list needs; a key without it
+    #: is refused here rather than by a 403 that would read as a bad credential.
+    ORG_LIST_PERMISSION = "view_org_conversations"
+
+    #: `/users/me`, read at most once per target (see `me`).
+    _me: dict | None = None
 
     def _map(self, item: dict) -> Conversation:
         return Conversation(
@@ -97,6 +107,140 @@ class CloudTarget(Target):
             query["page_id"] = page_id
         payload = self._get("/api/v1/app-conversations/search", query).json()
         return [self._map(item) for item in payload.get("items") or []], payload.get("next_page_id")
+
+    # -- conversations the user deleted ----------------------------------
+    def me(self) -> dict:
+        """`/users/me` once per target: org, user id, role and org permissions.
+
+        Read lazily and kept, because several calls want a field of it and the
+        payload is large. Raises on a transport failure; callers that treat it as
+        a hint (`my_permissions`) catch that themselves.
+        """
+        if self._me is None:
+            payload = self._get("/api/v1/users/me").json()
+            self._me = payload if isinstance(payload, dict) else {}
+        return self._me
+
+    def org_id(self) -> str:
+        """The organization this key belongs to, for the org-scoped routes."""
+        org = self.me().get("org_id")
+        if not org:
+            raise InvalidArgument(
+                "this host did not report an organization for the key, so the "
+                "organization list --include-deleted reads cannot be addressed"
+            )
+        return str(org)
+
+    def require_org_conversations(self) -> None:
+        """Refuse the org list before asking for it when the key cannot read it.
+
+        `/users/me` reports the role's permissions, so a plain member is told why
+        instead of getting a 403 the CLI would report as a rejected credential.
+        A host that does not report permissions is left to the server's answer.
+        """
+        permissions = self.my_permissions()
+        if permissions is not None and self.ORG_LIST_PERMISSION not in permissions:
+            raise InvalidArgument(
+                "--include-deleted reads the organization conversation list, which needs "
+                "an org admin or owner role on this host; this key has neither"
+            )
+
+    def _org_page(self, page: int, per_page: int = 100, params: dict | None = None) -> dict:
+        """One page of the organization conversation list, as the server sent it.
+
+        This is the only cloud route that still returns a conversation the user
+        deleted: `/api/v1/app-conversations` filters `deleted_at` out of both the
+        search and the by-id read.
+        """
+        query: dict = {"page": page, "per_page": per_page}
+        if params:
+            query.update(params)
+        try:
+            return self._get(f"/api/organizations/{self.org_id()}/conversations", query).json()
+        except AuthRejected as exc:
+            # The permission check above is best effort; the server is the truth.
+            raise InvalidArgument(
+                "--include-deleted reads the organization conversation list, which "
+                f"this key cannot read: {exc}"
+            ) from exc
+
+    def _org_map(self, item: dict) -> Conversation:
+        """An organization-list row as a conversation the usage folds understand.
+
+        The row carries the same totals as the app server's `metrics` snapshot, so
+        they are re-shaped into one and `usage_of` reads it unchanged. Two
+        differences matter: the id arrives dashed (everything else in `oh` uses
+        the undashed form, so it is normalised), and there is no
+        `parent_conversation_id` — `include_sub_conversations=true` already asks
+        for the whole tree, so the tree filters have nothing to test against.
+        """
+        raw = dict(item)
+        raw["metrics"] = {
+            "accumulated_cost": item.get("accumulated_cost"),
+            "accumulated_token_usage": {
+                "prompt_tokens": item.get("prompt_tokens"),
+                "completion_tokens": item.get("completion_tokens"),
+                "cache_read_tokens": item.get("cache_read_tokens"),
+                "cache_write_tokens": item.get("cache_write_tokens"),
+            },
+        }
+        return Conversation(
+            id=str(item.get("id") or "").replace("-", ""),
+            title=item.get("title"),
+            status=cloud_status(item),
+            sandbox_status=item.get("sandbox_status"),
+            sandbox_id=item.get("sandbox_id"),
+            repo=item.get("selected_repository"),
+            branch=item.get("selected_branch"),
+            model=item.get("llm_model"),
+            created_at=item.get("created_at"),
+            updated_at=item.get("updated_at"),
+            trigger=item.get("trigger"),
+            tags=item.get("tags") or {},
+            raw=raw,
+        )
+
+    def find_with_deleted(
+        self, filters: Filters | None = None, limit: int | None = 30
+    ) -> tuple[list[Conversation], int | None]:
+        """Walk the organization list, which includes the conversations deleted.
+
+        The window is the caller's: `--since`/`--until` run client-side because
+        the route takes no date filter, and only a title search is pushed down.
+        `children`/`parent_id` are dropped from the filter for the reason
+        `_org_map` gives. The route orders by `last_updated_at desc` with a
+        `conversation_id` tiebreaker (`sort_by`/`sort_order`, defaulting to that),
+        so — like `find` — the window decides reach: a conversation created long
+        ago but resumed since needs a wider `--limit`.
+        """
+        filters = filters or Filters()
+        self.require_org_conversations()
+        params: dict = {}
+        if filters.title_contains:
+            params["search"] = filters.title_contains
+        if filters.with_children:
+            params["include_sub_conversations"] = "true"
+        window = replace(filters, children=None, parent_id=None)
+        found: list[Conversation] = []
+        rows: int | None = None
+        page = 1
+        while limit is None or len(found) < limit:
+            payload = self._org_page(page, 100, params)
+            items = payload.get("items") or []
+            if not items:
+                break
+            total = payload.get("total_items")
+            rows = total if isinstance(total, int) else rows
+            for item in items:
+                record = self._org_map(item)
+                if self._matches(record, window):
+                    found.append(record)
+            total_pages = payload.get("total_pages")
+            if isinstance(total_pages, int) and page >= total_pages:
+                break
+            page += 1
+        found.sort(key=_newest_first, reverse=True)
+        return (found if limit is None else found[:limit]), rows
 
     def get(self, conversation_id: str) -> Conversation:
         payload = self._get("/api/v1/app-conversations", {"ids": conversation_id}).json()
@@ -515,10 +659,8 @@ class CloudTarget(Target):
         and a listing must not fail because a hint could not be computed.
         """
         try:
-            payload = self._get("/api/v1/users/me").json()
+            payload = self.me()
         except TargetError:
-            return None
-        if not isinstance(payload, dict):
             return None
         permissions = payload.get("permissions")
         return [str(item) for item in permissions] if isinstance(permissions, list) else None
