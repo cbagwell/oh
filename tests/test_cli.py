@@ -5844,17 +5844,23 @@ def _usage_bucket(model, prompt, completion, cache_read=0, cost=0.0):
     return snapshot
 
 
-def _usage_target(monkeypatch, records, *, total=None, kind="local", stats=None):
+def _usage_target(
+    monkeypatch, records, *, total=None, kind="local", stats=None, deleted=None, rows=None
+):
     """Point `oh usage` at a fixed window, recording the filters it asked for.
 
     `stats` maps a conversation id to the state events its walk should see, so a
     `--by day` test can give one conversation a series and another none.
+    `deleted` are the conversations only the deleted-inclusive route returns, and
+    `rows` is the size that route reports for the whole list (default: all it
+    returned); a plane given neither answers `HAS_DELETED = False`.
     """
     seen = {}
     events_by_conversation = stats or {}
 
     class FakeTarget(_FakeTargetBase):
         SERVER_FILTERS = frozenset({"since", "until"}) if kind == "cloud" else frozenset()
+        HAS_DELETED = deleted is not None
 
         def __enter__(self):
             return self
@@ -5869,7 +5875,15 @@ def _usage_target(monkeypatch, records, *, total=None, kind="local", stats=None)
             matched = [item for item in records if self._matches(item, filters)]
             return matched[:limit]
 
+        def find_with_deleted(self, filters, limit=100):
+            seen["filters"] = filters
+            matched = [
+                item for item in list(deleted or []) + records if self._matches(item, filters)
+            ]
+            return matched[:limit], rows if rows is not None else len(matched)
+
         def count(self, filters):
+            seen.setdefault("counts", []).append(filters)
             return len(records) if total is None else total
 
         def count_events(self, conversation_id, kind=None, body=None):
@@ -6831,3 +6845,203 @@ def test_conv_list_keeps_no_lower_bound_by_default(monkeypatch):
     assert seen["filters"].since is None
     assert all_time.exit_code == 0, all_time.output
     assert seen["filters"].since is None
+
+
+def test_usage_include_deleted_counts_them_and_says_so(monkeypatch):
+    """A total that includes deleted rows must not look like the one `conv list` shows."""
+    _usage_target(
+        monkeypatch,
+        [_usage_record("a" * 32, prompt=1000, cost=0.5)],
+        total=1,
+        kind="cloud",
+        deleted=[_usage_record("b" * 32, prompt=500)],
+    )
+
+    result = CliRunner().invoke(main, ["usage", "--since", "all", "--include-deleted"])
+
+    assert result.exit_code == 0, result.output
+    assert "cloud · 2 conversations (including deleted) · all time" in result.output
+    # The deleted conversation's 500 tokens are in the total, not just its count.
+    assert "1.5K in" in result.output
+
+
+def test_usage_without_the_flag_leaves_the_scope_line_alone(monkeypatch):
+    _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1, kind="cloud")
+
+    result = CliRunner().invoke(main, ["usage", "--since", "all"])
+
+    assert result.exit_code == 0, result.output
+    assert "cloud · 1 conversation · all time" in result.output
+    assert "including deleted" not in result.output
+
+
+def test_usage_include_deleted_is_refused_on_the_agent_server(monkeypatch):
+    """The agent server keeps no list of deleted rows, so the flag is a cloud flag."""
+    _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1)
+
+    result = CliRunner().invoke(main, ["usage", "--include-deleted"])
+
+    assert result.exit_code == 2, result.output
+    assert "cloud flag" in result.output
+
+
+def test_usage_include_deleted_json_records_the_source_and_drops_the_window_total(monkeypatch):
+    _usage_target(
+        monkeypatch,
+        [_usage_record("a" * 32)],
+        total=1,
+        kind="cloud",
+        deleted=[_usage_record("b" * 32)],
+        rows=2,
+    )
+
+    result = CliRunner().invoke(main, ["--json", "usage", "--since", "all", "--include-deleted"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["include_deleted"] is True
+    assert payload["deleted_source"] == {"rows": 2, "count": 1, "short": False}
+    assert payload["scanned"] == 2
+    # `/count` counts the rows the flag is not about, so there is no window total.
+    assert payload["total"] is None
+
+
+def test_usage_json_without_the_flag_has_no_deleted_source(monkeypatch):
+    _usage_target(monkeypatch, [_usage_record("a" * 32)], total=1, kind="cloud")
+
+    payload = json.loads(CliRunner().invoke(main, ["--json", "usage"]).output)
+
+    assert payload["include_deleted"] is False
+    assert payload["deleted_source"] is None
+
+
+def test_usage_include_deleted_warns_when_the_org_list_is_short(monkeypatch):
+    """The flag assumes the organization list is a superset; say so when it is not."""
+    _usage_target(
+        monkeypatch,
+        [_usage_record("a" * 32)],
+        total=5,
+        kind="cloud",
+        deleted=[],
+        rows=1,
+    )
+
+    result = CliRunner().invoke(main, ["usage", "--since", "all", "--include-deleted"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "the organization list reported 1 conversation but this host counts 5" in flat
+    assert "some may be missing from --include-deleted" in flat
+
+
+def test_usage_include_deleted_compares_two_whole_list_counts(monkeypatch):
+    """The guard must not compare a windowed count with an all-time list total.
+
+    The organization list reports every row it holds, so the only comparable count
+    is `/count` with no window. Here the window reaches 5 conversations while the
+    host holds 20, and the list reported 15: a windowed count (5) would have made
+    `15 < 5` false and hidden a genuinely short list.
+    """
+
+    class FakeTarget(_FakeTargetBase):
+        SERVER_FILTERS = frozenset({"since", "until"})
+        HAS_DELETED = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def find_with_deleted(self, filters, limit=100):
+            return [_usage_record("a" * 32)], 15
+
+        def count(self, filters):
+            return 5 if (filters.since or filters.until) else 20
+
+    _fake_target(monkeypatch, FakeTarget(), kind="cloud")
+
+    result = CliRunner().invoke(main, ["usage", "--include-deleted"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "the organization list reported 15 conversations but this host counts 20" in flat
+
+
+def test_usage_include_deleted_asks_for_the_count_without_a_window(monkeypatch):
+    seen = _usage_target(monkeypatch, [_usage_record("a" * 32)], kind="cloud", deleted=[], rows=1)
+
+    result = CliRunner().invoke(main, ["usage", "--include-deleted"])
+
+    assert result.exit_code == 0, result.output
+    counts = seen["counts"]
+    assert counts, "the guard did not count the host"
+    assert all(filters.since is None and filters.until is None for filters in counts)
+
+
+def test_usage_include_deleted_refuses_an_archived_partition(monkeypatch):
+    """The org list has no archived partition, so either flag would be a no-op."""
+    _usage_target(monkeypatch, [_usage_record("a" * 32)], kind="cloud", deleted=[])
+
+    for flag in ("--archived", "--active"):
+        result = CliRunner().invoke(main, ["usage", "--include-deleted", flag])
+
+        assert result.exit_code == 2, result.output
+        flat = " ".join(result.output.split())
+        assert "no archived partition" in flat
+        assert "--archived/--active" in flat
+
+
+def test_usage_include_deleted_names_the_flag_on_a_grouped_view(monkeypatch):
+    """A grouped view has no summary line, so the scope goes above the table."""
+    _usage_target(
+        monkeypatch,
+        [_usage_record("a" * 32)],
+        kind="cloud",
+        deleted=[_usage_record("b" * 32)],
+    )
+
+    result = CliRunner().invoke(main, ["usage", "--include-deleted", "--by", "model"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "conversations (including deleted)" in flat
+
+
+def test_usage_include_deleted_names_the_flag_above_a_day_table(monkeypatch):
+    """`--by day` is the one grouped view with its own table and no summary line."""
+    record = _usage_record(
+        "a" * 32,
+        buckets={"default": _usage_bucket("m", 31_000_000, 1_010_000, cost=0.048)},
+    )
+    stats = {
+        record.id: _day_events(
+            ("2026-11-11T02:00:00+00:00", 1_000, 100, 0.010),
+            ("2026-11-12T02:00:00+00:00", 31_000_000, 1_010_000, 0.048),
+        )
+    }
+    _usage_target(
+        monkeypatch,
+        [record],
+        kind="cloud",
+        stats=stats,
+        deleted=[_usage_record("b" * 32)],
+    )
+
+    result = CliRunner().invoke(main, ["usage", "--include-deleted", "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "2 conversations (including deleted)" in flat
+    # The marker has to sit above the table it describes, not after it.
+    assert flat.index("including deleted") < flat.index("DAY")
+    assert _local_day("2026-11-12T02:00:00+00:00") in flat
+
+
+def test_usage_help_names_the_deleted_source_and_the_role_it_needs():
+    result = CliRunner().invoke(main, ["usage", "--help"])
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert "--include-deleted" in flat
+    assert "org admin or owner role" in flat

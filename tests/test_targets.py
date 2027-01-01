@@ -1312,3 +1312,146 @@ def test_resolve_id_scans_with_children_included():
             CloudTarget(_cloud_host(), client).resolve_id("deadbeef")
 
     assert seen[0]["include_sub_conversations"] == "true"
+
+
+# -- the organization list, the one cloud route that still returns a deleted row
+
+ORG_ITEM = {
+    "id": "9de72ac4-b7b8-4d67-baa6-1fb5d18c2c02",
+    "title": "Deleted probe",
+    "llm_model": "openhands/deepseek-v4.1-flash",
+    "agent_kind": "openhands",
+    "user_id": "u1",
+    "user_email": "a@example.com",
+    "created_at": "2026-12-31T23:20:22.049931",
+    "updated_at": "2026-12-31T23:20:31.670932",
+    "sandbox_id": "sbx1",
+    "sandbox_status": None,
+    "runtime_url": None,
+    "execution_status": "finished",
+    "selected_repository": None,
+    "selected_branch": None,
+    "git_provider": None,
+    "trigger": "openhands_api",
+    "pr_number": [],
+    "pr_merged": None,
+    "tags": {"archiveworkspacepath": "/workspace/project"},
+    "accumulated_cost": 0.0,
+    "prompt_tokens": 94565,
+    "completion_tokens": 1342,
+    "total_tokens": 95907,
+    "cache_read_tokens": 86400,
+    "cache_write_tokens": 0,
+}
+
+
+def _org_client(handler):
+    return make_client(handler)
+
+
+def test_org_row_becomes_a_conversation_with_its_totals():
+    """The row carries what `metrics` carries, so the usage folds read it unchanged."""
+    seen = {}
+
+    def handler(request):
+        if request.url.path == "/api/v1/users/me":
+            return httpx.Response(
+                200, json={"org_id": "org1", "permissions": ["view_org_conversations"]}
+            )
+        assert request.url.path == "/api/organizations/org1/conversations"
+        seen["params"] = dict(request.url.params)
+        return httpx.Response(200, json={"items": [ORG_ITEM], "total_items": 1, "total_pages": 1})
+
+    with _org_client(handler) as client:
+        records, rows = CloudTarget(_cloud_host(), client).find_with_deleted(
+            Filters(with_children=True), limit=10
+        )
+
+    assert rows == 1
+    assert len(records) == 1
+    item = records[0]
+    # Dashed on this route, undashed everywhere else in `oh`; a mismatch would
+    # make `--by conversation` and every id lookup disagree with `conv list`.
+    assert item.id == "9de72ac4b7b84d67baa61fb5d18c2c02"
+    assert item.model == "openhands/deepseek-v4.1-flash"
+    assert item.status == "finished"
+    assert item.tags == {"archiveworkspacepath": "/workspace/project"}
+    usage = item.usage
+    assert usage is not None
+    assert usage.tokens.prompt == 94565
+    assert usage.tokens.completion == 1342
+    assert usage.tokens.cache_read == 86400
+    assert usage.tokens.total == 95907
+    assert usage.cost_by_currency == {}
+    # `oh usage` always asks for the tree, and this route needs telling.
+    assert seen["params"]["include_sub_conversations"] == "true"
+    assert seen["params"]["per_page"] == "100"
+
+
+def test_find_with_deleted_refuses_a_key_without_the_org_permission():
+    def handler(request):
+        assert request.url.path == "/api/v1/users/me"
+        return httpx.Response(200, json={"org_id": "org1", "permissions": ["view_org_settings"]})
+
+    with _org_client(handler) as client:
+        with pytest.raises(InvalidArgument) as exc:
+            CloudTarget(_cloud_host(), client).find_with_deleted(Filters(), limit=5)
+    assert "org admin or owner role" in str(exc.value)
+
+
+def test_find_with_deleted_turns_a_403_into_the_role_it_needs():
+    """Without a permission list the server decides; a 403 must not read as a bad key."""
+
+    def handler(request):
+        if request.url.path == "/api/v1/users/me":
+            return httpx.Response(200, json={"org_id": "org1"})
+        return httpx.Response(403, json={"detail": "Insufficient permissions"})
+
+    with _org_client(handler) as client:
+        with pytest.raises(InvalidArgument) as exc:
+            CloudTarget(_cloud_host(), client).find_with_deleted(Filters(), limit=5)
+    assert "organization conversation list" in str(exc.value)
+
+
+def test_find_with_deleted_skips_the_tree_filters_the_row_cannot_answer():
+    """The org row has no parent field, so a tree filter must not empty the window."""
+
+    def handler(request):
+        if request.url.path == "/api/v1/users/me":
+            return httpx.Response(
+                200, json={"org_id": "org1", "permissions": ["view_org_conversations"]}
+            )
+        return httpx.Response(200, json={"items": [ORG_ITEM], "total_items": 1, "total_pages": 1})
+
+    with _org_client(handler) as client:
+        records, _rows = CloudTarget(_cloud_host(), client).find_with_deleted(
+            Filters(children=True), limit=5
+        )
+    assert len(records) == 1
+
+
+def test_find_with_deleted_pages_and_filters_the_window_client_side():
+    """The route takes no date filter, so the window runs here — and it pages."""
+    pages = {}
+
+    def handler(request):
+        if request.url.path == "/api/v1/users/me":
+            return httpx.Response(
+                200, json={"org_id": "org1", "permissions": ["view_org_conversations"]}
+            )
+        page = request.url.params["page"]
+        pages[page] = True
+        item = dict(ORG_ITEM)
+        item["id"] = f"{page}de72ac4-b7b8-4d67-baa6-1fb5d18c2c02"
+        item["updated_at"] = "2026-12-01T00:00:00" if page == "1" else "2026-12-31T00:00:00"
+        return httpx.Response(200, json={"items": [item], "total_items": 2, "total_pages": 2})
+
+    since = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    with _org_client(handler) as client:
+        records, rows = CloudTarget(_cloud_host(), client).find_with_deleted(
+            Filters(since=since, with_children=True), limit=10
+        )
+
+    assert pages == {"1": True, "2": True}
+    assert rows == 2
+    assert [item.id for item in records] == ["2de72ac4b7b84d67baa61fb5d18c2c02"]

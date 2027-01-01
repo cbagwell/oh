@@ -44,6 +44,11 @@ class Target:
     #: no `include_sub_conversations`, so a count of a tree-under-one-root set
     #: would understate there; the agent server counts everything.
     COUNTS_SUB_CONVERSATIONS = True
+    #: Whether this plane can list conversations the user deleted. Cloud marks a
+    #: deleted row with `deleted_at` and keeps it, and one organization route
+    #: still returns it; the agent server has no such route, so a flag that asks
+    #: for them is a cloud-only flag rather than a filter every plane can honour.
+    HAS_DELETED = False
 
     def __init__(self, host: Host, client: httpx.Client | None = None) -> None:
         self.host = host
@@ -210,6 +215,22 @@ class Target:
         ]
         matches.sort(key=_newest_first, reverse=True)
         return matches if limit is None else matches[:limit]
+
+    def find_with_deleted(
+        self, filters: Filters | None = None, limit: int | None = 30
+    ) -> tuple[list[Conversation], int | None]:
+        """Conversations in the window, including the ones the user deleted.
+
+        Returns `(records, rows)` where `rows` is the source's own row count when
+        it reports one — it is the whole list, not the window, so a caller can
+        only compare it against a count of the same list, never against a count
+        of a filtered window.
+
+        Only planes with `HAS_DELETED` answer: a deleted conversation is a row
+        the ordinary read paths filter out, so this is a different route, not the
+        same one with a flag.
+        """
+        raise NotImplementedError
 
     def iter_conversations(
         self, max_items: int = 500, page_size: int = 100, params: dict | None = None

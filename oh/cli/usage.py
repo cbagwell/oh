@@ -46,7 +46,13 @@ _KINDS_SHOWN = 4
 DEFAULT_SINCE = "7d"
 
 
-def _scope_line(target: targets.Target, total: Total, archived: bool | None, window: str) -> str:
+def _scope_line(
+    target: targets.Target,
+    total: Total,
+    archived: bool | None,
+    window: str,
+    include_deleted: bool = False,
+) -> str:
     """`local · 15 conversations · last 7d`, naming the partition only when a flag asked."""
     count = total.conversations + total.without_usage
     if archived is True:
@@ -55,7 +61,11 @@ def _scope_line(target: targets.Target, total: Total, archived: bool | None, win
         noun = "active conversation" if count == 1 else "active conversations"
     else:
         noun = "conversation" if count == 1 else "conversations"
-    return f"{kind_label(target.host.kind)} · {count} {noun} · {window}"
+    # Say so in the line that carries the count: a total that silently includes
+    # conversations the user deleted is a different number from the one `conv list`
+    # shows, and the difference has to be visible where the number is.
+    suffix = " (including deleted)" if include_deleted else ""
+    return f"{kind_label(target.host.kind)} · {count} {noun}{suffix} · {window}"
 
 
 def _window_label(filters: targets.Filters, *, defaulted: bool) -> str:
@@ -108,11 +118,12 @@ def _summary_lines(
     kinds: dict[str, Total],
     archived: bool | None,
     window: str,
+    include_deleted: bool = False,
 ) -> list[str]:
     tokens = total.tokens
     cache = total.cache_hit_rate
     lines = [
-        _scope_line(target, total, archived, window),
+        _scope_line(target, total, archived, window, include_deleted),
         f"  {'tokens':<9}  {abbr(tokens.input_tokens)} in · {abbr(tokens.completion)} out"
         + (f" · {cache * 100:.0f}% cache hit" if cache is not None else ""),
         f"  {'cost':<9}  {_cost_line(total)}",
@@ -408,6 +419,13 @@ def _window_notes(shown: int, total: int | None, limit: int) -> list[str]:
 )
 @click.option("--archived", is_flag=True, help="Only archived conversations.")
 @click.option("--active", is_flag=True, help="Only active (non-archived) conversations.")
+@click.option(
+    "--include-deleted",
+    is_flag=True,
+    help="Cloud only: also count the conversations you deleted. Read from the "
+    "organization conversation list, which needs an org admin or owner role, and "
+    "carries totals only (no per-kind breakdown).",
+)
 @click.option("--wide", is_flag=True, help="Show every column regardless of terminal width.")
 @click.pass_context
 @handles_errors
@@ -421,6 +439,7 @@ def usage(
     scan_events: int,
     archived: bool,
     active: bool,
+    include_deleted: bool,
     wide: bool,
 ) -> None:
     """Spend and tokens across this host's conversations.
@@ -435,9 +454,24 @@ def usage(
     is the SDK's placeholder for a session that never recorded a model — missing
     data, not a model called that and not a mix. For one conversation,
     `oh conv usage <id>`.
+
+    `--include-deleted` (cloud) reads the organization conversation list instead,
+    the one route that still returns a conversation after its deletion: the app
+    server keeps the row and filters it out of everything else. Those rows carry
+    totals, not per-session buckets, so `--by kind` collapses to one row, and the
+    list has no archived partition, so `--archived`/`--active` cannot be combined
+    with it.
     """
     as_json = ctx.obj["json"]
     partition = archived_partition(archived, active)
+    if include_deleted and partition is not None:
+        # The organization list has no archived partition and reports no sandbox
+        # state for a deleted row, so either flag would silently do nothing — and
+        # `--active` would keep every deleted row while reading as a filter.
+        raise UsageError(
+            "--include-deleted reads the organization's list, which has no archived "
+            "partition: drop --archived/--active"
+        )
     # Sub-conversations are their own spend, so a total includes them: on cloud
     # the search hides them unless asked, while `/count` counts them (measured:
     # 8 counted, 7 returned by default), and a total that silently dropped one
@@ -458,12 +492,39 @@ def usage(
         raise UsageError("--until must be after --since")
     resolved = load_resolved(host_arg)
     with targets.target_for(resolved.host) as target:
-        records = target.find(filters, limit=limit)
-        total = target.count(filters)
+        if include_deleted and not target.HAS_DELETED:
+            raise UsageError(
+                "--include-deleted is a cloud flag: a local agent server has no list of "
+                "deleted conversations"
+            )
+        if include_deleted:
+            records, org_rows = target.find_with_deleted(filters, limit=limit)
+            # The organization list reports the size of the whole list — all time,
+            # sub-conversations included — and takes no date filter. The only count
+            # of the same population is `/count` with no window and no partition;
+            # comparing it with a windowed count would compare two different lists
+            # and could warn when nothing is wrong.
+            #
+            # The two sides are still not the same scope: `/count` carries no user
+            # or organization predicate (its select is the version and
+            # `deleted_at IS NULL`, nothing more), while the organization list is
+            # org-scoped. A deployment serving several organizations from one app
+            # server could therefore count more rows than the org list holds and
+            # print a spurious "some may be missing". That is why this is a warning
+            # and not a number: the failure direction is a sentence, and it cannot
+            # be verified without such a host.
+            whole = target.count(conversation_filters())
+            total = None
+        else:
+            records = target.find(filters, limit=limit)
+            org_rows = None
+            whole = None
+            total = target.count(filters)
         if filters.active_fields() - target.SERVER_FILTERS:
             # The plane counted before the client-side filters ran, so the number
             # would overstate what this window can reach.
             total = None
+        short = include_deleted and org_rows is not None and whole is not None and org_rows < whole
         window = Total()
         for item in records:
             window = window.record(item.usage)
@@ -493,6 +554,14 @@ def usage(
                 "tokens": window.unpriced_tokens,
             },
             "without_usage": window.without_usage,
+            "include_deleted": include_deleted,
+            # The source's own row count against this host's whole-list count (no
+            # window, sub-conversations included): `short` is true when the
+            # organization list reported fewer, which would mean it is not the
+            # superset this flag assumes.
+            "deleted_source": (
+                None if org_rows is None else {"rows": org_rows, "count": whole, "short": short}
+            ),
         }
         if days_fold is not None:
             payload["by"] = "day"
@@ -553,9 +622,27 @@ def usage(
         ui.warn("no conversations in this window")
         return
     notes: list[str] = []
+    if group_by and include_deleted:
+        # A grouped view prints no summary line, so the scope is named once above
+        # the table: a total that includes deleted conversations is a different
+        # number, and the flag has to be visible where the numbers are.
+        ui.console.print(
+            _scope_line(
+                target,
+                window,
+                partition,
+                _window_label(filters, defaulted=defaulted),
+                include_deleted,
+            )
+        )
     if not group_by:
         for line in _summary_lines(
-            target, window, kinds, partition, _window_label(filters, defaulted=defaulted)
+            target,
+            window,
+            kinds,
+            partition,
+            _window_label(filters, defaulted=defaulted),
+            include_deleted,
         ):
             ui.console.print(line)
         if window.without_usage:
@@ -570,6 +657,12 @@ def usage(
         _table(group_by, folded, records, wide)
         if group_by == "kind" and not any(item.usage and item.usage.buckets for item in records):
             notes.append(breakdown_unavailable(resolved.host.kind))
+    if short:
+        noun = "conversation" if org_rows == 1 else "conversations"
+        notes.append(
+            f"the organization list reported {org_rows} {noun} but this host counts "
+            f"{whole}; some may be missing from --include-deleted"
+        )
     notes += _window_notes(len(records), total, limit)
     if defaulted:
         notes.append(
