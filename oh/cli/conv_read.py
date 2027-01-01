@@ -276,7 +276,7 @@ def conv_list(
     # already there. 100 columns is where the count is worth the title it costs;
     # below that the table is byte-identical to before it existed.
     if wide or width >= 100:
-        cols.append(ui.Col("TOKENS", width=8))
+        cols.append(ui.Col("TOKENS", width=8, justify="right"))
     if wide:
         cols.append(ui.Col("TAGS", width=24))
 

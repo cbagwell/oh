@@ -619,6 +619,17 @@ def test_conv_list_shows_tokens_at_a_hundred_columns(monkeypatch):
     assert " 0 " not in result.output.split("TOKENS")[1]
 
 
+def test_conv_list_right_aligns_its_tokens_column(monkeypatch, right_aligned):
+    """The number ends under its header; the title keeps its left edge."""
+    _wire_list(monkeypatch)
+    monkeypatch.setattr(ui, "console", _console(width=100))
+
+    result = CliRunner().invoke(main, ["conv", "list"])
+
+    assert result.exit_code == 0, result.output
+    right_aligned(result.output, ("TOKENS",))
+
+
 @pytest.mark.parametrize("width", [80, 92, 99])
 def test_conv_list_has_no_tokens_column_below_a_hundred(monkeypatch, width):
     """Below the gate the table is exactly what it was before the column existed."""

@@ -6166,6 +6166,95 @@ def test_usage_by_model_splits_money_across_the_buckets_that_reported_it(monkeyp
     assert "0.0000" not in result.output
 
 
+def test_usage_by_model_right_aligns_its_numeric_columns(monkeypatch, right_aligned):
+    """Tokens, cache, cost and share line up on their last digit; the model does not."""
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={
+                "default": _usage_bucket("openhands/deepseek-v4.1-flash", 1_000_000, 10_000),
+                "condenser": _usage_bucket("openhands/glm-5.2", 20_000, 0),
+            },
+        )
+    ]
+    _usage_target(monkeypatch, records, total=1)
+    from rich.console import Console
+
+    from oh import ui
+
+    monkeypatch.setattr(ui, "console", Console(width=100, no_color=True))
+
+    result = CliRunner().invoke(main, ["usage", "--by", "model", "--wide"])
+
+    assert result.exit_code == 0, result.output
+    right_aligned(result.output, ("CONV", "TOKENS", "CACHE", "COST", "SHARE"))
+    # A name is text: it keeps its left edge.
+    name = next(line for line in result.output.splitlines() if line.startswith("openhands/"))
+    assert name[0] == "o"
+
+
+def test_usage_by_conversation_right_aligns_its_numeric_columns(monkeypatch, right_aligned):
+    """Tokens and cost line up; the id, the title and the model stay left.
+
+    `--by conversation` has its own column set, so `--by model`'s case does not
+    cover it.
+    """
+    records = [
+        _usage_record(
+            "a" * 32,
+            buckets={"default": _usage_bucket("openhands/deepseek-v4.1-flash", 1_000_000, 10_000)},
+        ),
+        _usage_record(
+            "b" * 32,
+            buckets={"default": _usage_bucket("openhands/glm-5.2", 20_000, 0)},
+        ),
+    ]
+    _usage_target(monkeypatch, records, total=2)
+    from rich.console import Console
+
+    from oh import ui
+
+    monkeypatch.setattr(ui, "console", Console(width=92, no_color=True))
+
+    result = CliRunner().invoke(main, ["usage", "--by", "conversation"])
+
+    assert result.exit_code == 0, result.output
+    right_aligned(result.output, ("TOKENS", "COST"))
+    row = next(line for line in result.output.splitlines() if line.startswith("aaaaaaaa"))
+    assert row[0] == "a"
+
+
+def test_usage_by_day_right_aligns_its_numeric_columns(monkeypatch, right_aligned):
+    """At a narrow width too: the day label stays left, every figure is flush right."""
+    priced = _usage_record(
+        "a" * 32, buckets={"default": _usage_bucket("openhands/glm-5.2", 2_000, 160, cost=0.5)}
+    )
+    free = _usage_record("b" * 32, buckets={"default": _usage_bucket("openhands/glm-5.2", 900, 90)})
+    stats = {
+        priced.id: _day_events(
+            (_recent(2), 1_000, 100, 0.2),
+            (_recent(1), 2_000, 160, 0.5),
+        ),
+        free.id: _day_events(
+            (_recent(2), 400, 40, None),
+            (_recent(1), 900, 90, None),
+        ),
+    }
+    _usage_target(monkeypatch, [priced, free], total=2, stats=stats)
+    from rich.console import Console
+
+    from oh import ui
+
+    monkeypatch.setattr(ui, "console", Console(width=80, no_color=True))
+
+    result = CliRunner().invoke(main, ["usage", "--by", "day"])
+
+    assert result.exit_code == 0, result.output
+    right_aligned(result.output, ("CONV", "TOKENS", "SHARE", "COST"))
+    day = next(line for line in result.output.splitlines() if line[:2] == "20")
+    assert day[0] == "2"
+
+
 def test_usage_json_sums_each_models_own_buckets(monkeypatch):
     records = [
         _usage_record(
@@ -7406,6 +7495,86 @@ def test_budget_cloud_user_rows_never_print_a_lifetime_spend(monkeypatch):
     for figure in ("11.25", "11.2565", "4321", "4,321"):
         assert figure not in flat, figure
     assert "SPENT" not in flat
+
+
+def test_budget_enterprise_user_rows_right_align_their_money(monkeypatch, right_aligned):
+    """Spend, cap and what is left line up on the decimal; the address does not."""
+    org = dict(ORG_PAYLOAD)
+    org["users"] = [
+        {
+            "user_id": "u1",
+            "user_email": "me@example.com",
+            "current_spend": 4.0,
+            "monthly_limit": 40.0,
+            "effective_monthly_limit": 40.0,
+        },
+        {
+            "user_id": "u2",
+            "user_email": "other@example.com",
+            "current_spend": 11.25,
+            "monthly_limit": 5.0,
+            "effective_monthly_limit": 5.0,
+        },
+    ]
+    _fake_target(monkeypatch, _BudgetTarget(budget=ME_PAYLOAD, org=org))
+
+    result = CliRunner().invoke(main, ["budget", "--users"])
+
+    assert result.exit_code == 0, result.output
+    right_aligned(result.output, ("SPENT", "LIMIT", "LEFT"))
+    user = next(line for line in result.output.splitlines() if "me@example.com" in line)
+    assert user[0] == "m"
+
+
+def test_budget_credits_rows_right_align_the_balance(monkeypatch, right_aligned):
+    _fake_target(monkeypatch, _BudgetTarget(credits=8.74))
+
+    result = CliRunner().invoke(main, ["budget", "--users"])
+
+    assert result.exit_code == 0, result.output
+    right_aligned(result.output, ("BALANCE",))
+
+
+def test_budget_user_rows_keep_their_money_at_a_narrow_width(monkeypatch, right_aligned):
+    """A long address must cost the address, never a digit of the money.
+
+    Right-justification puts a truncation's ellipsis exactly where the aligned
+    digits belong, so the label has to give way instead.
+    """
+    org = dict(ORG_PAYLOAD)
+    org["users"] = [
+        {
+            "user_id": "u1",
+            "user_email": "a-very-long-member-address@corporation.example",
+            "current_spend": 1234.56,
+            "monthly_limit": 2000.0,
+            "effective_monthly_limit": 2000.0,
+        },
+        {
+            "user_id": "u2",
+            "user_email": "other@example.com",
+            "current_spend": 0.5,
+            "monthly_limit": 2000.0,
+            "effective_monthly_limit": 2000.0,
+        },
+    ]
+    _fake_target(monkeypatch, _BudgetTarget(budget=ME_PAYLOAD, org=org))
+    from rich.console import Console
+
+    from oh import ui
+
+    monkeypatch.setattr(ui, "console", Console(width=80, no_color=True))
+
+    result = CliRunner().invoke(main, ["budget", "--users"])
+
+    assert result.exit_code == 0, result.output
+    # Every figure whole: no `$1,234.…` where the aligned digits should be.
+    for figure in ("$1,234.56", "$2,000.00", "$765.44", "$0.50", "$1,999.50"):
+        assert figure in result.output, figure
+    for line in result.output.splitlines():
+        if "$" in line:
+            assert "…" not in line.split("$", 1)[1], line
+    right_aligned(result.output, ("SPENT", "LIMIT", "LEFT"))
 
 
 def test_budget_cloud_user_rows_keep_the_lifetime_spend_in_the_json(monkeypatch):

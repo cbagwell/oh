@@ -20,3 +20,41 @@ def _clean_environment(monkeypatch, tmp_path):
     # every test gets an empty HOME: a test that forgets to patch a loader fails
     # here instead of passing on the developer's machine and failing on CI.
     monkeypatch.setenv("HOME", str(tmp_path))
+
+
+@pytest.fixture
+def right_aligned():
+    """Assert the named table columns end where their header words end.
+
+    A left-aligned column leaves the space its short values do not use on the
+    right; a right-aligned one leaves it on the left, so the cell's last
+    character sits under the header's last character. Only the block of rows
+    directly under the header is read, so a note below the table cannot satisfy
+    the check by accident.
+    """
+
+    def check(output: str, heads: tuple[str, ...]) -> None:
+        lines = output.splitlines()
+        index = next(
+            index for index, line in enumerate(lines) if all(head in line.split() for head in heads)
+        )
+        header = lines[index]
+        rows: list[str] = []
+        for line in lines[index + 1 :]:
+            if not line.strip():
+                break
+            rows.append(line)
+        assert rows, f"no rows under {header!r}"
+        for head in heads:
+            end = header.index(head) + len(head)
+            # The cell ends where the header word ends, and nothing continues past
+            # it: a left-aligned header would put `end` inside its column, where a
+            # longer figure still has digits.
+            offenders = [
+                row
+                for row in rows
+                if len(row) < end or row[end - 1] == " " or (len(row) > end and row[end] != " ")
+            ]
+            assert not offenders, f"{head} is not right-aligned: {offenders}"
+
+    return check
