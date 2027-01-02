@@ -41,7 +41,9 @@ def right_aligned():
         header = lines[index]
         rows: list[str] = []
         for line in lines[index + 1 :]:
-            if not line.strip():
+            # A row is padded between columns, so it carries a run of spaces; the
+            # summary count and its notes sit under the table unpadded.
+            if not line.strip() or "  " not in line:
                 break
             rows.append(line)
         assert rows, f"no rows under {header!r}"

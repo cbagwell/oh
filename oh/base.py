@@ -40,10 +40,6 @@ class Target:
     #: Conversations here are identified by the repository they work on
     #: (`--repo`); elsewhere they are identified by their workspace directory.
     HAS_REPOS = False
-    #: Whether `count` covers sub-conversations. The cloud count endpoint takes
-    #: no `include_sub_conversations`, so a count of a tree-under-one-root set
-    #: would understate there; the agent server counts everything.
-    COUNTS_SUB_CONVERSATIONS = True
     #: Whether this plane can list conversations the user deleted. Cloud marks a
     #: deleted row with `deleted_at` and keeps it, and one organization route
     #: still returns it; the agent server has no such route, so a flag that asks
@@ -189,27 +185,42 @@ class Target:
     def list(self, limit: int | None = 30, params: dict | None = None) -> list[Conversation]:
         """List up to `limit` conversations, paging (the API caps a page at 100).
 
-        `limit=None` walks every page.
+        `limit=None` walks every page. Pages are addressed by integer offset
+        there (`page_id` is a row count, not a cursor) and the search has no
+        secondary sort key, so two rows sharing a timestamp can land on two
+        pages. A row already collected is dropped rather than returned twice: a
+        deduplicated list is short by the repeat, and the source's own row count
+        still counts both, which is why a caller treats "count > rows" as the
+        plane overstating rather than a row being lost.
         """
         items: list[Conversation] = []
+        seen: set[str] = set()
         page_id: str | None = None
         while limit is None or len(items) < limit:
             want = 100 if limit is None else min(100, limit - len(items))
             batch, page_id = self._search(want, page_id, params)
             if not batch:
                 break
-            items.extend(batch)
-            if not page_id:
+            fresh = 0
+            for item in batch:
+                if item.id in seen:
+                    continue
+                seen.add(item.id)
+                items.append(item)
+                fresh += 1
+            # A page that adds nothing means the offset did not advance (or the
+            # whole page repeated), and asking again would return it forever.
+            if not fresh or not page_id:
                 break
         return items if limit is None else items[:limit]
 
     def find(self, filters: Filters | None = None, limit: int | None = 30) -> list[Conversation]:
         """List conversations, newest activity first, over a window of `limit`.
 
-        One window, one knob. The cloud app server returns newest-*created* and
-        ignores `sort_order`, so the window is what decides reach: a conversation
-        created long ago but resumed since needs a wider `--limit`. `limit=None`
-        walks every conversation.
+        One window, one knob. The cloud app server's search declares no sort
+        parameter at all, so it answers newest-*created* and the window is what
+        decides reach: a conversation created long ago but resumed since needs a
+        wider `--limit`. `limit=None` walks every conversation.
         """
         filters = filters or Filters()
         matches = [
@@ -283,11 +294,10 @@ class Target:
                 "or the full id from `oh conv list`"
             )
 
-        # Scan with sub-conversations included: a prefix must resolve to the
-        # conversation it names whether or not that conversation is a child, and
-        # the cloud plane hides children from a search by default.
+        # A prefix must resolve to the conversation it names whether or not that
+        # conversation is a child, and every plane's search returns children.
         matches, scanned = self._scan_prefix(
-            candidate, max_scan, self._server_params(Filters(with_children=True))
+            candidate, max_scan, self._server_params(Filters())
         )
         if len(matches) == 1:
             return matches[0].id, matches[0]

@@ -45,7 +45,6 @@ class CloudTarget(Target):
 
     HAS_SANDBOXES = True
     HAS_REPOS = True
-    COUNTS_SUB_CONVERSATIONS = False
     HAS_DELETED = True
     HAS_BUDGETS = True
     COUNT_PATH = "/api/v1/app-conversations/count"
@@ -83,7 +82,13 @@ class CloudTarget(Target):
     def _server_params(self, filters: Filters) -> dict:
         # The app server filters titles, tags and timestamps in SQL; it has no
         # status filter, and `selected_repository` is not filterable.
-        params: dict = {}
+        #
+        # Sub-conversations are a root filter here: excluded unless asked, while
+        # `/count` includes them. Asking on every read is what makes the search
+        # and the count describe the same population (and the same one the agent
+        # server always returns), so `--roots`, `--parent` and `--tree` narrow a
+        # fetched set instead of changing what is fetched.
+        params: dict = {"include_sub_conversations": "true"}
         if filters.title_contains:
             params["title__contains"] = filters.title_contains
         if filters.tags:
@@ -92,11 +97,6 @@ class CloudTarget(Target):
             params["updated_at__gte"] = filters.since.isoformat()
         if filters.until:
             params["updated_at__lt"] = filters.until.isoformat()
-        if filters.with_children:
-            # Sub-conversations are excluded from the search unless asked for.
-            # `/count` has no such parameter (it counts roots only), which is why
-            # `COUNTS_SUB_CONVERSATIONS` is False here.
-            params["include_sub_conversations"] = "true"
         return params
 
     def _search(
@@ -217,11 +217,11 @@ class CloudTarget(Target):
         """
         filters = filters or Filters()
         self.require_org_conversations()
-        params: dict = {}
+        # Same population as the app search: children are a root filter here
+        # too, so this list is asked for all of them.
+        params: dict = {"include_sub_conversations": "true"}
         if filters.title_contains:
             params["search"] = filters.title_contains
-        if filters.with_children:
-            params["include_sub_conversations"] = "true"
         window = replace(filters, children=None, parent_id=None)
         found: list[Conversation] = []
         rows: int | None = None

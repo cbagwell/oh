@@ -259,6 +259,16 @@ def hint(message: str) -> None:
     console.print(f"[warn]{message}[/]")
 
 
+def summary(message: str) -> None:
+    """How many conversations a table holds, directly under it.
+
+    No blank line, unlike `notes`: the count belongs to the rows, and a gap
+    would make it read as commentary about something else. Highlighting off, so
+    the figure is not the one word on the line that is not dim.
+    """
+    console.print(f"[dim]{message}[/]", highlight=False)
+
+
 def notes(messages: Iterable[str | None]) -> None:
     """Follow-up notes under a table, as one block after a single blank line.
 

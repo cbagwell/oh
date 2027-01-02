@@ -915,7 +915,8 @@ def test_cloud_limit_pages_past_the_100_cap():
 
     def handler(request):
         calls.append(dict(request.url.params))
-        items = [dict(CLOUD_ITEM, id=f"c{i}") for i in range(100)]
+        # Distinct ids per page: a plane that repeats a page is treated as done.
+        items = [dict(CLOUD_ITEM, id=f"c{len(calls)}-{i}") for i in range(100)]
         return httpx.Response(200, json={"items": items, "next_page_id": "more"})
 
     with make_client(handler) as client:
@@ -1260,14 +1261,11 @@ def test_conversation_json_carries_the_parent_link():
     assert payload["sub_conversation_ids"] == ["c2", "c3"]
 
 
-def test_filters_count_the_parent_fields_but_not_the_include_flag():
+def test_filters_count_the_parent_fields():
     from oh.models import Filters
 
     assert Filters(children=False).active_fields() == {"children"}
     assert Filters(parent_id="p1").active_fields() == {"parent_id"}
-    # `with_children` shapes the request; it is not a filter, so it must not
-    # make the total dishonest.
-    assert Filters(with_children=True).active_fields() == set()
 
 
 def test_cloud_maps_the_parent_link():
@@ -1283,7 +1281,8 @@ def test_cloud_maps_the_parent_link():
     assert conversations[0].child_ids == ["c2"]
 
 
-def test_cloud_asks_for_sub_conversations_only_when_asked():
+def test_cloud_asks_for_sub_conversations_on_every_read():
+    """A root filter on this route: asking always matches `/count` and the agent server."""
     seen = []
 
     def handler(request):
@@ -1293,10 +1292,9 @@ def test_cloud_asks_for_sub_conversations_only_when_asked():
     with make_client(handler) as client:
         target = CloudTarget(_cloud_host(), client)
         target.list(limit=1, params=target._server_params(Filters()))
-        target.list(limit=1, params=target._server_params(Filters(with_children=True)))
+        target.find(Filters(children=False), limit=1)
 
-    assert "include_sub_conversations" not in seen[0]
-    assert seen[1]["include_sub_conversations"] == "true"
+    assert [call["include_sub_conversations"] for call in seen] == ["true", "true"]
 
 
 def test_resolve_id_scans_with_children_included():
@@ -1364,7 +1362,7 @@ def test_org_row_becomes_a_conversation_with_its_totals():
 
     with _org_client(handler) as client:
         records, rows = CloudTarget(_cloud_host(), client).find_with_deleted(
-            Filters(with_children=True), limit=10
+            Filters(), limit=10
         )
 
     assert rows == 1
@@ -1449,7 +1447,7 @@ def test_find_with_deleted_pages_and_filters_the_window_client_side():
     since = datetime(2026, 12, 15, tzinfo=timezone.utc)
     with _org_client(handler) as client:
         records, rows = CloudTarget(_cloud_host(), client).find_with_deleted(
-            Filters(since=since, with_children=True), limit=10
+            Filters(since=since), limit=10
         )
 
     assert pages == {"1": True, "2": True}

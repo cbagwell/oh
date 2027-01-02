@@ -1020,7 +1020,9 @@ def test_conv_list_hints_when_rows_remain_beyond_the_window(monkeypatch):
             return False
 
         def find(self, filters, limit=30):
-            return [Conversation(id=f"{i}" * 32, title=f"c{i}") for i in range(2)]
+            # A plane that has more than the window: the probe asks for one row
+            # past it, so honouring `limit` is what makes the hint appear.
+            return [Conversation(id=f"{i}" * 32, title=f"c{i}") for i in range(limit)]
 
         def count(self, filters):
             return 143
@@ -1030,9 +1032,9 @@ def test_conv_list_hints_when_rows_remain_beyond_the_window(monkeypatch):
     result = CliRunner().invoke(main, ["conv", "list", "--limit", "2"])
 
     assert result.exit_code == 0, result.output
-    # A blank line separates the table from the hint.
-    assert "\n\nshowing 2 of 143 total" in result.output
-    assert "raise --limit to 143" in result.output
+    # The count sits directly under the table, no blank line: it belongs to the rows.
+    assert "\nshowing 2 of 143 — raise --limit to 143\n" in result.output
+    assert "143 total" not in result.output
 
 
 def test_conv_list_colours_the_status_column(monkeypatch):
@@ -1081,7 +1083,11 @@ def test_conv_list_json_reports_truncation_in_the_payload(monkeypatch):
             return False
 
         def find(self, filters, limit=30):
-            return [Conversation(id="c1" * 16, title="only")]
+            # More rows than the window: a search that has another row.
+            return [
+                Conversation(id=f"c{index + 1}" * 16, title=f"row {index}")
+                for index in range(limit)
+            ]
 
         def count(self, filters):
             return 99
@@ -1158,7 +1164,10 @@ def test_conv_list_ids_warns_on_stderr_when_the_window_is_full(monkeypatch):
             return False
 
         def find(self, filters, limit=30):
-            return [Conversation(id="c1" * 16)]
+            return [
+                Conversation(id=f"c{index + 1}" * 16, title=f"row {index}")
+                for index in range(limit)
+            ]
 
         def count(self, filters):
             return 99
@@ -1334,7 +1343,8 @@ def test_conv_list_passes_metadata_filters(monkeypatch):
     assert filters.tags == {"team": "platform"}
     assert filters.status == "running"
     assert filters.since is not None
-    assert seen["limit"] == 5
+    # One row past the window: that probe is what makes truncation exact.
+    assert seen["limit"] == 6
 
 
 def test_conv_find_prints_matches(monkeypatch):
@@ -1461,15 +1471,15 @@ def test_conv_find_scan_zero_walks_every_conversation(monkeypatch):
     assert result.exit_code == 0, result.output
 
 
-def test_conv_find_asks_the_plane_for_sub_conversations(monkeypatch):
-    """A search must reach children: the cloud list hides them by default."""
+def test_conv_find_searches_children_without_asking_for_them(monkeypatch):
+    """The plane returns children on every read, so `find` sets no children filter."""
     from oh.targets import MessageMatches
 
     seen = {}
 
     class FakeTarget(_FakeTargetBase):
         def find(self, filters, limit=20):
-            seen["with_children"] = filters.with_children
+            seen["children"] = filters.children
             return []
 
         def search_messages(self, conversation_id, text, *, max_matches=3, max_events=2000):
@@ -1480,16 +1490,14 @@ def test_conv_find_asks_the_plane_for_sub_conversations(monkeypatch):
     result = CliRunner().invoke(main, ["conv", "find", "squash"])
 
     assert result.exit_code == 0, result.output
-    assert seen["with_children"] is True
+    assert seen["children"] is None
 
 
-def test_conv_find_drops_a_total_the_plane_cannot_count(monkeypatch):
-    """`/count` cannot include children, so it covers less than the scan walked."""
+def test_conv_find_keeps_the_total_when_the_plane_can_count(monkeypatch):
+    """With server-side filters the count covers the same rows the scan walked."""
     from oh.targets import Conversation, MessageMatches
 
     class FakeTarget(_FakeTargetBase):
-        COUNTS_SUB_CONVERSATIONS = False
-
         def find(self, filters, limit=20):
             return [Conversation(id="c1" * 16, title="Squash work")]
 
@@ -1505,8 +1513,10 @@ def test_conv_find_drops_a_total_the_plane_cannot_count(monkeypatch):
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
-    assert payload["total"] is None
-    assert payload["truncated"] is False
+    # 143 rows exist and only the default --scan window was read, so the total is
+    # honest and the payload says the scan stopped short.
+    assert payload["total"] == 143
+    assert payload["truncated"] is True
 
 
 def test_conv_find_flags_a_full_window_when_it_cannot_count(monkeypatch):
@@ -1514,8 +1524,6 @@ def test_conv_find_flags_a_full_window_when_it_cannot_count(monkeypatch):
     from oh.targets import Conversation, MessageMatches
 
     class FakeTarget(_FakeTargetBase):
-        COUNTS_SUB_CONVERSATIONS = False
-
         def find(self, filters, limit=20):
             return [Conversation(id=f"{index:032x}", title=f"c{index}") for index in range(limit)]
 
@@ -1527,13 +1535,20 @@ def test_conv_find_flags_a_full_window_when_it_cannot_count(monkeypatch):
 
     _fake_target(monkeypatch, FakeTarget())
 
-    result = CliRunner().invoke(main, ["conv", "find", "squash", "--scan", "2"])
+    # `--status` runs on the client, so the plane's count covers more than the scan.
+    result = CliRunner().invoke(
+        main, ["conv", "find", "squash", "--scan", "2", "--status", "running"]
+    )
 
     assert result.exit_code == 0, result.output
     assert "raise --scan" in result.output
 
     payload = json.loads(
-        CliRunner().invoke(main, ["conv", "find", "squash", "--scan", "2", "--json"]).stdout
+        CliRunner()
+        .invoke(
+            main, ["conv", "find", "squash", "--scan", "2", "--status", "running", "--json"]
+        )
+        .stdout
     )
     assert payload["total"] is None
     assert payload["truncated"] is True
@@ -3857,7 +3872,10 @@ def test_conv_list_does_not_claim_a_total_when_a_filter_runs_client_side(monkeyp
         SERVER_FILTERS = frozenset({"title_contains"})
 
         def find(self, filters=None, limit=30):
-            return [Conversation(id="c1", title="Only one")]
+            return [
+                Conversation(id=f"c{index}" * 8, title=f"row {index}")
+                for index in range(limit)
+            ]
 
         def count(self, filters):
             return 26
@@ -3866,14 +3884,65 @@ def test_conv_list_does_not_claim_a_total_when_a_filter_runs_client_side(monkeyp
 
     local = CliRunner().invoke(main, ["conv", "list", "--status", "running", "--limit", "1"])
     assert local.exit_code == 0, local.output
-    assert "26 total" not in local.output
-    assert "raise --limit to scan further" in local.output
+    assert local.output.splitlines()[-1] == (
+        "showing 1 — more exist; total unknown (the filters run after the window)"
+    )
+    assert "26" not in local.output
 
     server_side = CliRunner().invoke(
         main, ["conv", "list", "--title-contains", "one", "--limit", "1"]
     )
     assert server_side.exit_code == 0, server_side.output
-    assert "showing 1 of 26 total" in server_side.output
+    assert server_side.output.splitlines()[-1] == "showing 1 of 26 — raise --limit to 26"
+
+
+def test_conv_list_summary_drops_its_reason_when_the_line_would_not_fit(monkeypatch):
+    """A wrapped count reads as a row, so a narrow table keeps the fact and drops the why."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from oh import ui
+    from oh.targets import Conversation
+
+    class FakeTarget(_FakeTargetBase):
+        SERVER_FILTERS = frozenset()
+
+        def find(self, filters=None, limit=30):
+            return [Conversation(id="c1" * 16, title="only") for _ in range(limit)]
+
+    _fake_target(monkeypatch, FakeTarget())
+    out = StringIO()
+    monkeypatch.setattr(ui, "console", Console(width=40, file=out, force_terminal=True))
+
+    result = CliRunner().invoke(main, ["conv", "list", "--status", "running", "--limit", "2"])
+
+    assert result.exit_code == 0, result.output
+    assert "showing 2 — more exist; total unknown" in out.getvalue()
+    assert "the filters run after the window" not in out.getvalue()
+
+
+def test_conv_list_does_not_claim_a_total_the_rows_contradict(monkeypatch):
+    """A count above a complete window is not a total: the plane lost or repeated a row."""
+    from oh.targets import Conversation
+
+    class FakeTarget(_FakeTargetBase):
+        SERVER_FILTERS = frozenset()
+
+        def find(self, filters=None, limit=30):
+            return [Conversation(id="c1" * 16, title="only")]
+
+        def count(self, filters):
+            return 7
+
+    _fake_target(monkeypatch, FakeTarget())
+
+    result = CliRunner().invoke(main, ["conv", "list", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["total"] is None
+    assert payload["truncated"] is False
 
 
 def test_debug_is_accepted_before_the_group():
@@ -5488,12 +5557,11 @@ def test_auth_login_refuses_an_empty_key(tmp_path, monkeypatch, argv, stdin):
 # -- parent/child tree -----------------------------------------------------
 
 
-def _tree_target(monkeypatch, items, *, counts_children=True):
+def _tree_target(monkeypatch, items):
     """A target that serves `items` in order and applies the real filters."""
 
     class FakeTarget(_FakeTargetBase):
         HAS_REPOS = False
-        COUNTS_SUB_CONVERSATIONS = counts_children
         SERVER_FILTERS = frozenset()
 
         def find(self, filters=None, limit=30):
@@ -5546,14 +5614,18 @@ def test_conv_list_tree_nests_children_and_counts_them(monkeypatch):
 
     assert result.exit_code == 0, result.output
     lines = [line for line in result.output.splitlines() if line.strip()]
-    # Header, then newest / parent / its two children / the orphan.
-    assert [line.split()[0] for line in lines[1:]] == [
+    # Header, then newest / parent / its two children / the orphan; then the count.
+    assert [line.split()[0] for line in lines[1:6]] == [
         "aaaaaaaa",
         "bbbbbbbb",
         "├─",
         "└─",
         "eeeeeeee",
     ]
+    assert lines[6] == "5 conversations"
+    # An orphan prints at the top level, so the marker says why it is not nested.
+    assert "↑ orphan" in lines[5]
+    assert "↑ = a sub-conversation whose parent is not in this list" in result.output
     assert "(2 children)" in result.output
     assert "cccccccc" in lines[3] and "child one" in lines[3]
     assert "dddddddd" in lines[4]
@@ -5567,32 +5639,22 @@ def test_conv_list_flat_by_default_keeps_the_old_order(monkeypatch):
     assert result.exit_code == 0, result.output
     assert "├─" not in result.output
     assert "(2 children)" not in result.output
-    ids = [line.split()[0] for line in result.output.splitlines()[1:] if line.strip()]
+    ids = [line.split()[0] for line in result.output.splitlines()[1:6] if line.strip()]
     assert ids == ["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee"]
 
 
-def test_conv_list_tree_asks_for_children_and_drops_the_dishonest_total(monkeypatch):
-    """The cloud count cannot see children, so `--tree` must not print a total."""
+def test_conv_list_tree_and_flat_report_the_same_total(monkeypatch):
+    """One population: `--tree` no longer needs a count the search cannot match."""
 
-    class FakeTarget(_FakeTargetBase):
-        HAS_REPOS = True
-        COUNTS_SUB_CONVERSATIONS = False
-        SERVER_FILTERS = frozenset()
+    _tree_target(monkeypatch, _tree_items())
 
-        def find(self, filters=None, limit=30):
-            return _tree_items()
+    flat = CliRunner().invoke(main, ["conv", "list", "--json"])
+    tree = CliRunner().invoke(main, ["conv", "list", "--tree", "--json"])
 
-        def count(self, filters=None):
-            return 99
-
-    _fake_target(monkeypatch, FakeTarget())
-
-    result = CliRunner().invoke(main, ["conv", "list", "--tree", "--json"])
-
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.stdout)
-    assert payload["total"] is None
-    assert payload["truncated"] is False
+    assert flat.exit_code == 0, flat.output
+    assert tree.exit_code == 0, tree.output
+    assert json.loads(flat.stdout)["total"] == 5
+    assert json.loads(tree.stdout)["total"] == 5
 
 
 def test_conv_list_tree_json_stays_flat_with_the_links(monkeypatch):
@@ -5619,7 +5681,7 @@ def test_conv_list_parent_shows_only_that_conversations_children(monkeypatch):
     result = CliRunner().invoke(main, ["conv", "list", "--parent", "bbbbbbbb-2", "--wide"])
 
     assert result.exit_code == 0, result.output
-    ids = [line.split()[0] for line in result.output.splitlines()[1:] if line.strip()]
+    ids = [line.split()[0] for line in result.output.splitlines()[1:3] if line.strip()]
     assert ids == ["cccccccc", "dddddddd"]
 
 
@@ -5629,8 +5691,8 @@ def test_conv_list_roots_hides_every_child(monkeypatch):
     result = CliRunner().invoke(main, ["conv", "list", "--roots", "--wide"])
 
     assert result.exit_code == 0, result.output
-    ids = [line.split()[0] for line in result.output.splitlines()[1:] if line.strip()]
-    # `--roots` asks for rows whose parent field is empty, which stays true no
+    ids = [line.split()[0] for line in result.output.splitlines()[1:3] if line.strip()]
+    # `--roots` keeps rows whose parent field is empty, which stays true no
     # matter what the window loaded. `eeeeeeee` names a parent, so it is a child
     # here even though `--tree` would render it at the top level as an orphan.
     assert ids == ["aaaaaaaa", "bbbbbbbb"]
@@ -5658,7 +5720,10 @@ def test_conv_list_tree_says_when_children_fell_outside_the_window(monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "(1 child)" in result.output
-    assert "1 sub-conversation of these parents is not in this result" in result.output
+    assert (
+        "showing 3 of 5 — raise --limit to 5 · 1 sub-conversation outside this list"
+        in result.output
+    )
 
 
 def test_conv_list_tree_stays_quiet_when_it_cannot_know(monkeypatch):
@@ -5668,7 +5733,7 @@ def test_conv_list_tree_stays_quiet_when_it_cannot_know(monkeypatch):
     result = CliRunner().invoke(main, ["conv", "list", "--tree", "--limit", "3"])
 
     assert result.exit_code == 0, result.output
-    assert "not in this result" not in result.output
+    assert "outside this list" not in result.output
 
 
 def test_conv_list_flat_stays_quiet_when_every_child_is_in_the_window(monkeypatch):
@@ -5683,8 +5748,8 @@ def test_conv_list_flat_stays_quiet_when_every_child_is_in_the_window(monkeypatc
     assert flat.exit_code == 0, flat.output
     assert tree.exit_code == 0, tree.output
     assert "cccccccc" in flat.output and "dddddddd" in flat.output
-    assert "not in this result" not in flat.output
-    assert "not in this result" not in tree.output
+    assert "outside this list" not in flat.output
+    assert "outside this list" not in tree.output
 
 
 def test_conv_list_flat_says_when_a_child_is_missing_from_the_result(monkeypatch):
@@ -5699,13 +5764,16 @@ def test_conv_list_flat_says_when_a_child_is_missing_from_the_result(monkeypatch
     both_tree = CliRunner().invoke(main, ["conv", "list", "--limit", "2", "--tree"])
 
     assert one.exit_code == 0, one.output
-    assert "1 sub-conversation of these parents is not in this result" in one.output
+    assert (
+        "showing 3 of 5 — raise --limit to 5 · 1 sub-conversation outside this list"
+        in one.output
+    )
     # Flat and `--tree` count the same window, so they cannot disagree.
-    assert one_tree.output.count("not in this result") == 1
-    assert "1 sub-conversation of these parents is not in this result" in one_tree.output
+    assert one_tree.output.count("outside this list") == 1
+    assert "· 1 sub-conversation outside this list" in one_tree.output
     assert both.exit_code == 0, both.output
-    assert "2 sub-conversations of these parents are not in this result" in both.output
-    assert "2 sub-conversations of these parents are not in this result" in both_tree.output
+    assert "· 2 sub-conversations outside this list" in both.output
+    assert "· 2 sub-conversations outside this list" in both_tree.output
 
 
 def test_conv_list_flat_counts_a_child_present_even_when_it_is_not_nested(monkeypatch):
@@ -5718,8 +5786,8 @@ def test_conv_list_flat_counts_a_child_present_even_when_it_is_not_nested(monkey
     flat = CliRunner().invoke(main, ["conv", "list", "--wide"])
     tree = CliRunner().invoke(main, ["conv", "list", "--wide", "--tree"])
 
-    assert "not in this result" not in flat.output
-    assert "not in this result" not in tree.output
+    assert "outside this list" not in flat.output
+    assert "outside this list" not in tree.output
 
 
 def test_conv_list_roots_does_not_claim_children_are_outside(monkeypatch):
@@ -5731,7 +5799,7 @@ def test_conv_list_roots_does_not_claim_children_are_outside(monkeypatch):
     result = CliRunner().invoke(main, ["conv", "list", "--roots", "--wide"])
 
     assert result.exit_code == 0, result.output
-    assert "not in this result" not in result.output
+    assert "outside this list" not in result.output
 
 
 def test_conv_list_parent_does_not_claim_children_are_outside(monkeypatch):
@@ -5743,7 +5811,7 @@ def test_conv_list_parent_does_not_claim_children_are_outside(monkeypatch):
     result = CliRunner().invoke(main, ["conv", "list", "--parent", "bbbbbbbb-2", "--wide"])
 
     assert result.exit_code == 0, result.output
-    assert "not in this result" not in result.output
+    assert "outside this list" not in result.output
 
 
 def test_conv_list_tree_ids_print_in_tree_order(monkeypatch):

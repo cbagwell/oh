@@ -516,10 +516,9 @@ def usage(
             "--include-deleted reads the organization's list, which has no archived "
             "partition: drop --archived/--active"
         )
-    # Sub-conversations are their own spend, so a total includes them: on cloud
-    # the search hides them unless asked, while `/count` counts them (measured:
-    # 8 counted, 7 returned by default), and a total that silently dropped one
-    # would be wrong by that conversation's usage.
+    # Sub-conversations are their own spend, so a total includes them: the agent
+    # server always returns them and the cloud search is asked for them on every
+    # read, so no row a `/count` includes can be missing from the sum.
     # A default window, because the event scan behind `--by day` scales with
     # history and because the Agent Canvas and Enterprise budget views open on
     # seven days. `--since all` asks for the old unbounded behaviour, and an
@@ -530,7 +529,6 @@ def usage(
         since=DEFAULT_SINCE if defaulted else since,
         until=until,
         archived=partition,
-        with_children=True,
     )
     if filters.since and filters.until and filters.until <= filters.since:
         raise UsageError("--until must be after --since")

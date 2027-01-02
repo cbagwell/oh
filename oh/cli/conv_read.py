@@ -82,6 +82,34 @@ def _print_footer(footer: str | None, *, missing: str | None = None) -> None:
         ui.warn(missing)
 
 
+def _summary_line(
+    *, shown: int, total: int | None, truncated: bool, outside: int
+) -> str:
+    """The one line under the table: what is here, and what is not.
+
+    `truncated` comes from fetching one row past the window, so it is exact
+    whatever the plane can count; `total` only refines it into "of N". The
+    reason for an unknown total is a clause, not a sentence: it is dropped when
+    the line would not fit, because a wrapped count reads as a table row.
+    """
+    plural = "" if shown == 1 else "s"
+    if truncated and total is not None:
+        line = f"showing {shown} of {total} — raise --limit to {total}"
+    elif truncated:
+        line = f"showing {shown} — more exist; total unknown"
+        reason = " (the filters run after the window)"
+        if len(line) + len(reason) <= ui.console.width:
+            line += reason
+    else:
+        line = f"{shown} conversation{plural}"
+    if outside:
+        children = "" if outside == 1 else "s"
+        clause = f" · {outside} sub-conversation{children} outside this list"
+        if len(line) + len(clause) <= ui.console.width:
+            line += clause
+    return line
+
+
 @conv.command("list")
 @click.option("--host", "host_arg", help="Host name or URL.")
 @click.option("--status", "status_filter", help="Only conversations in this execution status.")
@@ -162,7 +190,8 @@ def _print_footer(footer: str | None, *, missing: str | None = None) -> None:
     "--ids",
     "ids_only",
     is_flag=True,
-    help="Print ids only, one per line, for shell loops (no jq needed).",
+    help="Print ids only, one per line, for shell loops (no jq needed). "
+    "Every conversation, sub-conversations included; --roots gives parents only.",
 )
 @click.pass_context
 @handles_errors
@@ -192,10 +221,9 @@ def conv_list(
     as_json = ctx.obj["json"]
     if roots and parent_filter:
         raise UsageError("--roots and --parent select different rows; pick one")
-    # All three tree flags need sub-conversations in the result set: the cloud
-    # app server omits them by default, and `--roots`/`--parent` would then
-    # filter a set that can never contain a child.
-    wants_children = bool(tree or roots or parent_filter)
+    # Every read returns children (`include_sub_conversations` is pinned on the
+    # cloud search), so these flags narrow what was fetched rather than asking
+    # the plane for a different set — the same rows local has always returned.
     filters = conversation_filters(
         status=status_filter,
         repo=repo_filter,
@@ -209,14 +237,19 @@ def conv_list(
         automations=automations,
         archived=archived_partition(archived, active),
         children=False if roots else None,
-        with_children=True if wants_children else None,
     )
     resolved = load_resolved(host_arg)
     with targets.target_for(resolved.host) as target:
         check_plane_filters(target, repo=repo_filter, workspace=workspace_filter)
         if parent_filter:
             filters.parent_id = target.resolve_id(parent_filter)
-        items = target.find(filters, limit=limit)
+        # One row past the window is what makes truncation exact: the count can
+        # only say how big the population is, never whether this window reached
+        # the end of it, and with a client-side filter the count is not even
+        # about the same set.
+        items = target.find(filters, limit=limit + 1)
+        truncated = len(items) > limit
+        items = items[:limit]
         total = target.count(filters)
         has_repos = target.HAS_REPOS
         kind = target.host.kind
@@ -224,18 +257,16 @@ def conv_list(
             # The plane counts before the client-side filters run, so the number
             # would overstate what this command can actually reach.
             total = None
-        if filters.with_children and not target.COUNTS_SUB_CONVERSATIONS:
-            # `/count` cannot see sub-conversations on this plane, so its number
-            # covers a smaller set than the search does.
+        elif not truncated and total is not None and total != len(items):
+            # The count and the rows disagree (a repeated row folded out of an
+            # offset page, or a row the plane no longer returns): neither number
+            # describes what is here, so claim neither.
             total = None
 
-    truncated = total is not None and total > limit
     # One row per line either way; `--tree` only decides whether children are
     # indented under their parent or listed flat in the same order.
     tree_rows = (
-        targets.nest_conversations(items)
-        if tree
-        else [targets.TreeRow(item, "", 0) for item in items]
+        targets.nest_conversations(items) if tree else targets.flat_rows(items)
     )
     if ids_only:
         if as_json:
@@ -251,6 +282,10 @@ def conv_list(
             ui.warn(f"at most --limit={limit} ids; raise it to cover the rest")
         return
     if as_json:
+        # `truncated` means the search had another row, and `total` is the
+        # plane's own count of the same population: with children in the
+        # search (and in the count) the two agree, so a consumer can trust
+        # `total == len(conversations)` when `truncated` is false.
         payload = {
             "conversations": [conversation_json(item, kind) for item in items],
             "limit": limit,
@@ -297,12 +332,19 @@ def conv_list(
         if row.child_count:
             plural = "ren" if row.child_count > 1 else ""
             suffix = f" ({row.child_count} child{plural})"
-        title = truncate(item.title or "(untitled)", max(8, title_budget - len(suffix)))
+        # A sub-conversation whose parent fell outside the window prints as a
+        # root, so mark it: indentation alone cannot say why it is not nested.
+        mark = "↑ " if row.orphan else ""
+        title = truncate(
+            item.title or "(untitled)", max(8, title_budget - len(suffix) - len(mark))
+        )
         if archived and not show_status:
             title += " (archived)"
-        if suffix:
-            title_cell: ui.Cell = Text(title, style="dim" if archived else "")
-            title_cell.append(suffix, style="dim")
+        if mark or suffix:
+            title_cell: ui.Cell = Text(mark, style="dim")
+            title_cell.append(title, style="dim" if archived else "")
+            if suffix:
+                title_cell.append(suffix, style="dim")
         else:
             title_cell = (title, "dim" if archived else "")
         if row.prefix:
@@ -347,20 +389,12 @@ def conv_list(
         if roots or parent_filter
         else sum(1 for item in items for child in item.child_ids if child not in present)
     )
-    hinted = truncated or (total is None and len(items) >= limit)
-    if truncated:
+    ui.summary(
+        _summary_line(shown=len(items), total=total, truncated=truncated, outside=outside)
+    )
+    if any(row.orphan for row in tree_rows):
         ui.console.print()
-        ui.hint(f"showing {len(items)} of {total} total — raise --limit to {total} to reach them")
-    elif total is None and len(items) >= limit:
-        ui.console.print()
-        ui.hint(f"showing {len(items)} — more may match; raise --limit to scan further")
-    if outside:
-        if not hinted:
-            ui.console.print()
-        ui.hint(
-            f"{outside} sub-conversation{'s' if outside > 1 else ''} of these parents "
-            f"{'are' if outside > 1 else 'is'} not in this result"
-        )
+        ui.note("↑ = a sub-conversation whose parent is not in this list")
 
 
 @conv.command("show")
@@ -573,9 +607,6 @@ def conv_find(
         without_tags=without_tags,
         automations=automations,
         archived=archived_partition(archived, active),
-        # A search has to reach every conversation the plane can name, and the
-        # cloud app server leaves sub-conversations out of a search by default.
-        with_children=True,
     )
     resolved = load_resolved(host_arg)
     hits: list[tuple[targets.Conversation, targets.MessageMatches]] = []
@@ -585,10 +616,6 @@ def conv_find(
         candidates = target.find(filters, limit=scan or None)
         total = target.count(filters) if scan else None
         if filters.active_fields() - target.SERVER_FILTERS:
-            total = None
-        if filters.with_children and not target.COUNTS_SUB_CONVERSATIONS:
-            # `/count` cannot see sub-conversations here, so the number would
-            # cover a smaller set than the scan just walked.
             total = None
         if candidates:
             with ui.console.status(f"Searching {len(candidates)} conversations…") as spinner:
@@ -604,8 +631,7 @@ def conv_find(
                         break
 
     # A full window is all a plane that cannot count leaves us, and stopping
-    # there is still a partial search: the cloud cannot count sub-conversations,
-    # so `total` is None exactly where children are in scope.
+    # there is still a partial search.
     partial = bool(scan) and (total > scan if total is not None else len(candidates) >= scan)
 
     if as_json:

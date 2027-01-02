@@ -189,10 +189,6 @@ class Filters:
     children: bool | None = None
     # Only the direct children of this conversation id.
     parent_id: str | None = None
-    # Not a filter: ask the plane to put sub-conversations in the result set at
-    # all. The cloud app server omits them by default; the agent server always
-    # includes them, so this is a no-op there.
-    with_children: bool | None = None
 
     @property
     def empty(self) -> bool:
@@ -360,6 +356,31 @@ class TreeRow:
     prefix: str
     #: Children nested directly under this row (0 for a leaf).
     child_count: int
+    #: True when this row's parent is not in the result set, so it prints as a
+    #: root: indentation cannot show it is a sub-conversation.
+    orphan: bool = False
+
+
+def orphan_ids(items: list[Conversation]) -> set[str]:
+    """Ids of conversations whose parent is not among `items`.
+
+    The child's `parent_id` is the only half of the link both planes send: the
+    cloud app server leaves `sub_conversation_ids` empty on every row, so a
+    parent cannot report a child that a filter or a window dropped, but a child
+    can always report the parent it lost.
+    """
+    present = {item.id for item in items}
+    return {
+        item.id
+        for item in items
+        if item.parent_id and item.parent_id != item.id and item.parent_id not in present
+    }
+
+
+def flat_rows(items: list[Conversation]) -> list[TreeRow]:
+    """`items` as unindented rows, marking the ones whose parent is missing."""
+    orphans = orphan_ids(items)
+    return [TreeRow(item, "", 0, item.id in orphans) for item in items]
 
 
 def nest_conversations(items: list[Conversation]) -> list[TreeRow]:
@@ -372,10 +393,13 @@ def nest_conversations(items: list[Conversation]) -> list[TreeRow]:
 
     A conversation whose parent is not in `items` stays at the top level rather
     than disappearing, which is what the UI does when a parent falls outside the
-    loaded page. Cycles cannot happen (the server creates parents first) but a
-    malformed one degrades to a flat list instead of recursing forever.
+    loaded page. It carries `orphan` so a reader is not left to guess why a
+    sub-conversation is unindented. Cycles cannot happen (the server creates
+    parents first) but a malformed one degrades to a flat list instead of
+    recursing forever.
     """
     by_id = {item.id: item for item in items}
+    orphans = orphan_ids(items)
     children: dict[str, list[Conversation]] = {}
     roots: list[Conversation] = []
     for item in items:
@@ -386,7 +410,7 @@ def nest_conversations(items: list[Conversation]) -> list[TreeRow]:
             roots.append(item)
 
     if not roots and items:
-        return [TreeRow(item, "", 0) for item in items]
+        return [TreeRow(item, "", 0, item.id in orphans) for item in items]
 
     rows: list[TreeRow] = []
 
@@ -399,7 +423,7 @@ def nest_conversations(items: list[Conversation]) -> list[TreeRow]:
             prefix = indent + ("└─ " if last else "├─ ")
             child_indent = indent + ("   " if last else "│  ")
         kids = [kid for kid in children.get(item.id, []) if kid.id not in seen]
-        rows.append(TreeRow(item, prefix, len(kids)))
+        rows.append(TreeRow(item, prefix, len(kids), item.id in orphans))
         for index, kid in enumerate(kids):
             walk(kid, child_indent, index == len(kids) - 1, False, seen | {kid.id})
 

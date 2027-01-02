@@ -485,7 +485,6 @@ def conversation_filters(
     archived: bool | None = None,
     children: bool | None = None,
     parent_id: str | None = None,
-    with_children: bool | None = None,
 ) -> targets.Filters:
     return targets.Filters(
         status=status,
@@ -501,7 +500,6 @@ def conversation_filters(
         archived=archived,
         children=children,
         parent_id=parent_id,
-        with_children=with_children,
     )
 
 

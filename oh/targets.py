@@ -39,9 +39,11 @@ from .models import (  # noqa: F401  (re-exported)
     ensure_id,
     event_summary,
     event_text,
+    flat_rows,
     is_archived,
     is_automation_conversation,
     nest_conversations,
+    orphan_ids,
     parse_timestamp,
     sandbox_label,
 )
